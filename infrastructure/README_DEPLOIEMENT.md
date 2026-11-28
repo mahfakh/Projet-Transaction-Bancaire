@@ -6,15 +6,26 @@
 kinesis_producer.py (PC) ──► Kinesis (1 shard) ──► Lambda fraud-score ──► DynamoDB (transactions, historique porteurs)
                                                       │  └─ événement invalide / échec répété ──► SQS fraud-dlq
                                                       └─ risque INVESTIGATE ou HIGH ──► Step Functions fraud-investigation
-                                                             InvestigateTransaction (Lambda) → CreateAlert (Lambda, DynamoDB + métrique)
+                                                             InvestigateTransaction (Lambda) → CreateAlert (Lambda, DynamoDB + métrique + rapport S3 chiffré)
                                                              → si HIGH : NotifyAnalyst (SNS e-mail) → AwaitHumanReview
 Tableau de bord Streamlit (APP_MODE=live) ──► lit / met à jour les alertes DynamoDB (revue humaine)
 CloudWatch : logs JSON des Lambdas, métrique HighRiskAlertCount (EMF), alarme ≥ 5 alertes HIGH / 5 min
+S3 : rapports JSON minimisés, bucket privé chiffré avec KMS, expiration automatique après 30 jours
 ```
 
 Spécificités AWS Academy : toutes les ressources utilisent le rôle existant **LabRole** (création de
 rôles interdite) ; région **us-east-1** ; Bedrock peut être bloqué (repli déterministe signalé par
 `generated_by = rule_based_fallback`).
+
+### Scoring du modèle : Lambda ou SageMaker
+
+Par défaut, la pile SAM utilise le modèle embarqué dans l'image Lambda. Le paramètre
+`SageMakerEndpointName` reste vide. Pour utiliser SageMaker, déployez d'abord le modèle
+avec `scripts/package_sagemaker_model.py`, `Dockerfile.sagemaker` et
+`infrastructure/sagemaker/template.yaml`, puis renseignez le nom exact de l'endpoint
+dans le paramètre `SageMakerEndpointName` de la pile SAM. Le `LabRole` doit autoriser
+`sagemaker:InvokeEndpoint`. Sans endpoint accessible, laissez le paramètre vide afin
+que le scoring local à Lambda reste actif.
 
 ## Coût estimé (budget Learner Lab : 50 $)
 

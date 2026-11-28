@@ -31,27 +31,10 @@ from src.agent.schemas import (
     LLMInvestigation,
     RiskLevel,
 )
+from src.agent.prompts import SYSTEM_PROMPT, build_user_prompt
 from src.config import get_config
 
 VALID_UNCERTAINTY = {"LOW", "MODERATE", "HIGH"}
-
-
-# Prompt système hautement contraint pour l'Agent LLM
-SYSTEM_PROMPT = """Tu es un Agent IA spécialisé dans l'explication et l'investigation de signaux de fraude bancaire pour assister un analyste humain.
-Règles strictes :
-1. Tu ne prends AUCUNE décision de blocage ou de validation.
-2. Tu ne dois JAMAIS inventer de données non fournies dans le contexte.
-3. Tu ne dois JAMAIS modifier le score de risque calculé par le modèle ML.
-4. Identifie clairement les éléments observés et cite explicitement les informations qui manquent pour confirmer ou infirmer la fraude.
-5. Indique toujours ton niveau d'incertitude (LOW, MODERATE, HIGH).
-6. Réponds impérativement au format JSON structuré selon les champs requis :
-   - investigation_summary (string)
-   - observed_risk_factors (list de strings)
-   - missing_information (list de strings)
-   - uncertainty (string : LOW, MODERATE ou HIGH)
-   - suggested_review (string : recommandation d'action pour l'analyste)
-7. Réponds UNIQUEMENT avec l'objet JSON, sans texte avant ni après.
-"""
 
 
 def extract_json_object(text: str) -> Dict[str, Any]:
@@ -100,7 +83,8 @@ class LLMInvestigator:
             "currency": str(tx_data.get("currency", "USD")),
             "card_network": str(tx_data.get("card4", "Inconnu")),
             "product_code": str(tx_data.get("ProductCD", "N/A")),
-            "device_info": str(tx_data.get("DeviceInfo", tx_data.get("device_info", "Non renseigné"))),
+            # Ne pas envoyer la valeur brute du fingerprint au fournisseur LLM.
+            "device_present": bool(tx_data.get("DeviceInfo", tx_data.get("device_info"))),
             "email_domain": str(tx_data.get("P_emaildomain", "Non renseigné")),
             "behavioral_context": {
                 "transactions_last_24h": signals.transactions_last_24h,
@@ -152,7 +136,7 @@ class LLMInvestigator:
             )
 
         if b_ctx["device_changed"]:
-            factors.append(f"Changement d'équipement de connexion détecté ({ctx['device_info']}).")
+            factors.append("Changement d'équipement de connexion détecté, sans transmettre son identifiant brut.")
 
         email = ctx["email_domain"]
         if email not in ["Non renseigné", "gmail.com", "yahoo.com", "hotmail.com"]:
@@ -160,7 +144,7 @@ class LLMInvestigator:
 
         # Identification objective des informations manquantes
         missing.append("Confirmation directe du porteur de carte (contact client / 3-D Secure non renseigné).")
-        if ctx["device_info"] in ["Non renseigné", "Unknown", "nan"]:
+        if not ctx["device_present"]:
             missing.append("Détails d'empreinte numérique du terminal (Device Fingerprint absent).")
         missing.append("Historique d'adresses de livraison antérieures pour comparaison avec addr1.")
 
@@ -214,30 +198,37 @@ class LLMInvestigator:
                 import boto3
                 self._bedrock_client = boto3.client("bedrock-runtime", region_name=self.aws_region)
 
+            if not self.model_id:
+                raise ValueError("BEDROCK_MODEL_ID doit être défini lorsque LLM_PROVIDER=bedrock")
             resp = self._bedrock_client.converse(
                 modelId=self.model_id,
                 system=[{"text": SYSTEM_PROMPT}],
                 messages=[{
                     "role": "user",
-                    "content": [{"text": "Données de transaction pour analyse :\n" + json.dumps(ctx, ensure_ascii=False)}],
+                    "content": [{"text": build_user_prompt(ctx)}],
                 }],
                 inferenceConfig={"maxTokens": self.max_tokens, "temperature": self.temperature},
             )
             raw_text = resp["output"]["message"]["content"][0]["text"]
             parsed = extract_json_object(raw_text)
 
-            uncertainty = str(parsed.get("uncertainty", "MODERATE")).upper()
+            uncertainty = str(parsed["uncertainty"]).upper()
             if uncertainty not in VALID_UNCERTAINTY:
-                uncertainty = "MODERATE"
+                raise ValueError("Valeur uncertainty invalide dans la réponse LLM")
+            factors = parsed["observed_risk_factors"]
+            missing = parsed["missing_information"]
+            if (not isinstance(factors, list) or not all(isinstance(x, str) for x in factors)
+                    or not isinstance(missing, list) or not all(isinstance(x, str) for x in missing)):
+                raise ValueError("Les champs de facteurs et d'informations manquantes doivent être des listes de texte")
 
             # La validation Pydantic rejette une sortie incomplète (ex. résumé manquant)
             return LLMInvestigation(
                 transaction_id=ctx["transaction_id"],  # jamais repris du modèle : il ne doit rien inventer
-                investigation_summary=parsed["investigation_summary"],
-                observed_risk_factors=list(parsed.get("observed_risk_factors", [])),
-                missing_information=list(parsed.get("missing_information", [])),
+                investigation_summary=str(parsed["investigation_summary"]),
+                observed_risk_factors=factors[:20],
+                missing_information=missing[:20],
                 uncertainty=uncertainty,
-                suggested_review=parsed["suggested_review"],
+                suggested_review=str(parsed["suggested_review"]),
                 generated_by=f"bedrock:{self.model_id}",
             )
         except Exception as e:

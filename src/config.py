@@ -37,6 +37,7 @@ class AppConfig:
     bedrock_model_id: str
     llm_temperature: float
     llm_max_tokens: int
+    model_lifecycle: Dict[str, Any]
     storage_dir: Path
 
     @property
@@ -62,6 +63,7 @@ def get_config(settings_path: str | None = None) -> AppConfig:
     raw = _load_yaml(Path(settings_path) if settings_path else DEFAULT_SETTINGS_PATH)
     aws = raw.get("aws", {})
     agent = raw.get("agent", {})
+    model_lifecycle = raw.get("model_lifecycle", {})
 
     mode = str(_env("APP_MODE", aws.get("mode", "local"))).lower()
     if mode not in ("local", "live"):
@@ -80,5 +82,6 @@ def get_config(settings_path: str | None = None) -> AppConfig:
         bedrock_model_id=_env("BEDROCK_MODEL_ID", agent.get("model_id", "")),
         llm_temperature=float(_env("LLM_TEMPERATURE", agent.get("temperature", 0.1))),
         llm_max_tokens=int(_env("LLM_MAX_TOKENS", agent.get("max_tokens", 700))),
+        model_lifecycle=model_lifecycle,
         storage_dir=Path(_env("LOCAL_STORAGE_DIR", str(BASE_DIR / "data" / "storage"))),
     )

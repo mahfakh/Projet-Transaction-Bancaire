@@ -16,7 +16,7 @@
      [ Contexte Comportemental (F4) ] (Vélocité 24h, Écart aux habitudes, Changement terminal)
                    │
                    ▼
-      [ Modèle ML LightGBM (F3) ] (Score de risque 0.0 - 1.0, ROC-AUC: 0.943, PR-AUC: 0.734)
+      [ Modèle ML configurable (F3) ] (LightGBM / XGBoost / Random Forest)
                    │
          Score >= Seuil d'investigation ?
           ┌────────┴────────┐
@@ -26,8 +26,9 @@
 [ Agent LLM d'Investigation (F5) ] │
 (Facteurs observés, Manques, Incertitude)
           │                 │
+          ├──► [ Rapport JSON minimisé dans S3, chiffré KMS ]
           ▼                 ▼
-[ File d'Alertes DynamoDB / S3 ] ◄── [ Persistance Transactions (F8) ]
+[ Alerte DynamoDB ] ◄──────── [ Persistance Transactions (F8) ]
           │
           ▼
 [ Tableau de Bord Streamlit (F7) ]
@@ -71,7 +72,7 @@
 
 ## Déploiement AWS
 
-Le système est déployé en serverless sur AWS (AWS Academy Learner Lab) : Kinesis → Lambda (modèle embarqué dans une image Docker) → DynamoDB, investigation orchestrée par Step Functions, notification SNS, observabilité CloudWatch. Le guide complet (déploiement en une commande, démonstration, coûts, suppression) est dans [infrastructure/README_DEPLOIEMENT.md](infrastructure/README_DEPLOIEMENT.md).
+L'architecture cible est serverless sur AWS Academy Learner Lab : Kinesis → Lambda (modèle embarqué dans une image Docker) → DynamoDB, investigation orchestrée par Step Functions, notification SNS, observabilité CloudWatch. Le déploiement AWS reste à effectuer dans votre compte ; les instructions sont dans [infrastructure/README_DEPLOIEMENT.md](infrastructure/README_DEPLOIEMENT.md).
 
 Les mêmes modules tournent en local (`APP_MODE=local`, stockage fichier, sans frais) ou sur AWS (`APP_MODE=live`), voir `.env.example`.
 
@@ -94,6 +95,7 @@ aws/
 ├── src/
 │   ├── agent/
 │   │   ├── llm_investigator.py            # Agent LLM avec contraintes strictes et sortie structurée
+│   │   ├── prompts.py                     # Prompts versionnés et sérialisation du contexte
 │   │   └── schemas.py                     # Schémas et contrats Pydantic (Section 4)
 │   ├── aws/
 │   │   ├── adapter.py                     # Double adaptateur : Local Mock ↔ AWS Boto3
@@ -109,12 +111,14 @@ aws/
 │   ├── models/
 │   │   ├── experiment.py                  # Étude comparative : SMOTE, scale_pos_weight, seuils
 │   │   ├── scorer.py                      # Service d'inférence temps réel et seuillage
-│   │   └── train.py                       # Entraînement et évaluation LightGBM
+│   │   ├── train.py                       # Entraînement LightGBM, XGBoost ou Random Forest
+│   │   └── drift.py                       # Profil de référence et score PSI de dérive
 │   └── stream/
 │       ├── generator.py                   # Ingestion temps réel et file de rejet (DLQ)
 │       └── seed_demo.py                   # Injection de transactions de test
 ├── tests/
-│   └── test_fraud_system.py               # Tests unitaires et d'intégration pytest
+│   ├── test_fraud_system.py               # Tests unitaires et d'intégration pytest
+│   └── test_dynamic_modeling.py           # Tests choix du modèle, dérive et prompt LLM
 ├── requirements.txt
 └── README.md
 ```
@@ -173,15 +177,34 @@ python src/models/experiment.py
 
 ---
 
-### E. Entraînement du Modèle Champion (F3)
-Pour réentraîner le modèle LightGBM optimisé et régénérer les artefacts sérialisés dans `data/models/` :
+### E. Entraînement d'un candidat (F3)
+Le type se choisit dans `config/settings.yaml` (`detection.model_type`) ou en argument. Par défaut, l'entraînement crée un candidat isolé sous `data/models/candidates/` et ne remplace pas les artefacts utilisés par le scoring :
 ```bash
-python src/models/train.py
+python src/models/train.py --model-type xgboost --sample-size 150000
 ```
+Les choix disponibles sont `lightgbm`, `xgboost` et `random_forest`. Le rapport candidat est écrit dans `data/reports/candidates/`. Après avoir vérifié les métriques, vous pouvez demander la promotion ; elle n'est appliquée que si ROC-AUC ≥ 0,90 et PR-AUC ≥ 0,70 :
+```bash
+python src/models/train.py --model-type xgboost --sample-size 150000 --promote
+```
+Ces seuils sont des garde-fous de démonstration, à ajuster selon le coût des fausses alertes et des fraudes manquées. Ils ne remplacent pas une validation temporelle métier. Un changement de colonnes ou de sens des variables nécessite aussi une adaptation du prétraitement, puis les tests.
+
+### F. Contrôle de dérive
+Une promotion génère `data/reports/drift_baseline.json`. Pour le modèle fourni, vous pouvez initialiser un profil de référence à partir des premières lignes des données d'entraînement :
+```bash
+python scripts/check_data_drift.py ieee-fraud-detection/train_transaction.csv --identity-csv ieee-fraud-detection/train_identity.csv --limit 120000 --initialize-baseline
+```
+Comparez ensuite un nouveau lot avant de planifier un réentraînement :
+```bash
+python scripts/check_data_drift.py ieee-fraud-detection/test_transaction.csv --identity-csv ieee-fraud-detection/test_identity.csv --limit 50000
+```
+Le rapport affiche les variables dont le PSI atteint 0,20 ; la commande retourne le code 2 si une dérive est détectée. Cela déclenche une analyse et une évaluation sur des données étiquetées, pas un réentraînement automatique. Vérifiez les résultats d'analystes dès qu'ils sont disponibles et comparez le candidat au modèle en service avant promotion.
+
+### G. Agent LLM sur Bedrock
+L'agent conserve un mode local `mock` sans frais et peut appeler Bedrock avec `LLM_PROVIDER=bedrock`. Le modèle par défaut est configurable (`BEDROCK_MODEL_ID=amazon.nova-micro-v1:0` dans `us-east-1`). Les prompts versionnés sont dans `src/agent/prompts.py`. Le contexte est limité aux signaux nécessaires ; aucune décision de blocage n'est déléguée au LLM et une réponse non conforme déclenche le repli déterministe. Dans Learner Lab, l'appel dépend des permissions Bedrock du rôle et de l'accès au modèle.
 
 ---
 
-### F. Injection de Données de Démonstration (Flux & Alertes)
+### H. Injection de Données de Démonstration (Flux & Alertes)
 Pour alimenter la base de données locale avec un lot initial de transactions simulées et d'alertes à réviser :
 ```bash
 python src/stream/seed_demo.py
@@ -189,7 +212,7 @@ python src/stream/seed_demo.py
 
 ---
 
-### G. Lancement du Tableau de Bord Streamlit (F7)
+### I. Lancement du Tableau de Bord Streamlit (F7)
 Pour démarrer l'interface web de supervision et de revue analyste :
 
 ```bash

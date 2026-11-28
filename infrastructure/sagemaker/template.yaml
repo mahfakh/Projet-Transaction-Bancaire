@@ -1,0 +1,45 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: SageMaker endpoint serving the selected fraud classifier (LightGBM, XGBoost, or Random Forest)
+Parameters:
+  LabRoleName:
+    Type: String
+    Default: LabRole
+  EndpointName:
+    Type: String
+    Default: fraud-model-prototype
+  InferenceImageUri:
+    Type: String
+  ModelDataUrl:
+    Type: String
+  InstanceType:
+    Type: String
+    Default: ml.t3.medium
+    AllowedValues: [ml.t3.medium, ml.t3.large, ml.m5.large]
+Resources:
+  FraudModel:
+    Type: AWS::SageMaker::Model
+    Properties:
+      ExecutionRoleArn: !Join ['', ['arn:', !Ref AWS::Partition, ':iam::', !Ref AWS::AccountId, ':role/', !Ref LabRoleName]]
+      EnableNetworkIsolation: true
+      PrimaryContainer:
+        Image: !Ref InferenceImageUri
+        ModelDataUrl: !Ref ModelDataUrl
+  FraudEndpointConfig:
+    Type: AWS::SageMaker::EndpointConfig
+    Properties:
+      ProductionVariants:
+        - VariantName: AllTraffic
+          ModelName: !GetAtt FraudModel.ModelName
+          InitialInstanceCount: 1
+          InstanceType: !Ref InstanceType
+          InitialVariantWeight: 1.0
+  FraudEndpoint:
+    Type: AWS::SageMaker::Endpoint
+    Properties:
+      EndpointName: !Ref EndpointName
+      EndpointConfigName: !GetAtt FraudEndpointConfig.EndpointConfigName
+Outputs:
+  EndpointName:
+    Value: !Ref FraudEndpoint
+  InstanceType:
+    Value: !Ref InstanceType

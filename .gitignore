@@ -13,6 +13,7 @@ ieee-fraud-detection/
 
 # 2. ENVIRONNEMENT VIRTUEL & DÉPENDANCES
 .venv/
+.aws-build/
 venv/
 env/
 ENV/

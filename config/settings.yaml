@@ -22,6 +22,11 @@ detection:
     high_risk: 0.80      # >= 0.80 : Risque très élevé (Alerte prioritaire)
   model_type: "lightgbm" # "lightgbm" ou "xgboost" ou "random_forest"
 
+model_lifecycle:
+  min_roc_auc_for_promotion: 0.90
+  min_pr_auc_for_promotion: 0.70
+  drift_psi_threshold: 0.20
+
 behavioral:
   velocity_window_hours: 24
   amount_deviation_sigma: 2.5
@@ -32,7 +37,7 @@ behavioral:
 
 agent:
   provider: "mock" # "mock" (analyse déterministe sans frais) ou "bedrock"   [env: LLM_PROVIDER]
-  model_id: "us.anthropic.claude-haiku-4-5-20251001-v1:0"                      # [env: BEDROCK_MODEL_ID]
+  model_id: "amazon.nova-micro-v1:0"                                           # [env: BEDROCK_MODEL_ID]
   temperature: 0.1
   max_tokens: 700
 

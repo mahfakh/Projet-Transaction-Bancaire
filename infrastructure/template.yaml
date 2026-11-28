@@ -33,7 +33,11 @@ Parameters:
     Description: bedrock = tente Bedrock puis repli déterministe signalé si l'accès est refusé
   BedrockModelId:
     Type: String
-    Default: us.anthropic.claude-haiku-4-5-20251001-v1:0
+    Default: amazon.nova-micro-v1:0
+  SageMakerEndpointName:
+    Type: String
+    Default: ''
+    Description: Endpoint SageMaker optionnel (vide = modèle embarqué dans Lambda)
 
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
@@ -48,10 +52,34 @@ Globals:
         TRANSACTIONS_TABLE: !Ref TransactionsTable
         CARD_HISTORY_TABLE: !Ref CardHistoryTable
         METRICS_NAMESPACE: BankingFraudDetection
+        INVESTIGATION_REPORTS_BUCKET: !Ref InvestigationReportsBucket
+        SAGEMAKER_ENDPOINT_NAME: !Ref SageMakerEndpointName
         LLM_PROVIDER: !Ref LlmProvider
         BEDROCK_MODEL_ID: !Ref BedrockModelId
 
 Resources:
+  # Rapport d'investigation privé, chiffré et expiré après 30 jours.
+  InvestigationReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Join ['', ['fraud-investigation-reports-', !Ref AWS::AccountId, '-', !Ref AWS::Region, '-', !Ref Environment]]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: alias/aws/s3
+            BucketKeyEnabled: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireInvestigationReportsAfter30Days
+            Status: Enabled
+            ExpirationInDays: 30
+
   # ---------------------------------------------------------------- Ingestion (F1)
   TransactionStream:
     Type: AWS::Kinesis::Stream
@@ -215,6 +243,9 @@ Resources:
       AlarmActions: [!Ref HighRiskAlertTopic]
 
 Outputs:
+  InvestigationReportsBucketName:
+    Description: Bucket privé des rapports d'investigation (expiration 30 jours)
+    Value: !Ref InvestigationReportsBucket
   KinesisStreamName:
     Description: Flux à alimenter avec src/stream/kinesis_producer.py (--stream)
     Value: !Ref TransactionStream

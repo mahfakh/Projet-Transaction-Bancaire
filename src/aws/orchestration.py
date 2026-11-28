@@ -12,6 +12,7 @@ Le pipeline est découpé en deux phases réutilisables :
 
 from __future__ import annotations
 
+import os
 import sys
 import uuid
 from pathlib import Path
@@ -100,9 +101,14 @@ class FraudDetectionPipeline:
         from src.models.scorer import FraudScorer
 
         self.mode = mode or get_config().mode
-        # Historique des porteurs : mémoire en local, table DynamoDB en live (persistant entre Lambdas)
+        endpoint_name = os.environ.get("SAGEMAKER_ENDPOINT_NAME", "").strip()
+        if self.mode == "live" and endpoint_name:
+            from src.models.sagemaker_endpoint import SageMakerFraudScorer
+            self.scorer = SageMakerFraudScorer(endpoint_name)
+        else:
+            self.scorer = FraudScorer(config_path=config_path)
+        # Historique persistant des porteurs dans DynamoDB en mode live.
         self.context_engine = BehavioralContextEngine.from_config(self.mode)
-        self.scorer = FraudScorer(config_path=config_path)
         # Le fournisseur LLM est réglé indépendamment du mode de stockage (LLM_PROVIDER),
         # car le sandbox AWS Academy peut bloquer Bedrock même en mode "live".
         self.investigator = LLMInvestigator()

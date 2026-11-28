@@ -1,0 +1,10 @@
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PATH=/opt/program:$PATH
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/program
+COPY requirements-sagemaker.txt requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+COPY sagemaker/serve.py serve.py
+COPY sagemaker/entrypoint.py entrypoint.py
+EXPOSE 8080
+ENTRYPOINT ["python","/opt/program/entrypoint.py"]

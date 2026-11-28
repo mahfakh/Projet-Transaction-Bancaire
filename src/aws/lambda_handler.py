@@ -207,6 +207,42 @@ def _notification_text(alert: Any, investigation: Optional[LLMInvestigation]) ->
     return "\n".join(lines)
 
 
+def _archive_investigation_report(
+    event: Dict[str, Any], alert: Any, investigation: Optional[LLMInvestigation]
+) -> Optional[str]:
+    """Archive un rapport JSON minimisé dans le bucket S3 privé du stack."""
+    bucket = os.environ.get("INVESTIGATION_REPORTS_BUCKET")
+    if not bucket:
+        return None
+
+    transaction = minimal_transaction(event["transaction"])
+    key = (
+        f"investigations/{time.strftime('%Y/%m/%d', time.gmtime())}/"
+        f"{_execution_name(alert.transaction_id)}.json"
+    )
+    report = {
+        "schema_version": 1,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "alert_id": alert.alert_id,
+        "transaction_id": alert.transaction_id,
+        "risk_level": alert.risk_level.value,
+        "fraud_score": alert.fraud_score,
+        "transaction": transaction,
+        "detection": event["detection"],
+        "investigation": investigation.model_dump(mode="json") if investigation else None,
+        "human_review_status": "PENDING",
+    }
+    _client("s3").put_object(
+        Bucket=bucket,
+        Key=key,
+        Body=json.dumps(report, ensure_ascii=False, default=str).encode("utf-8"),
+        ContentType="application/json",
+        ServerSideEncryption="aws:kms",
+        SSEKMSKeyId="alias/aws/s3",
+    )
+    return f"s3://{bucket}/{key}"
+
+
 def create_alert_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]:
     """Étape « CreateAlert » : enregistre l'alerte pour l'analyste (F6) et publie les métriques (F9).
 
@@ -224,12 +260,25 @@ def create_alert_handler(event: Dict[str, Any], context: Any = None) -> Dict[str
 
     alert = build_alert(event["transaction"], detection, investigation)
     _storage.save_alert(alert)
+
+    report_uri = None
+    try:
+        report_uri = _archive_investigation_report(event, alert, investigation)
+    except Exception as exc:
+        # L'alerte reste visible pour l'analyste même si l'archivage est temporairement indisponible.
+        _log("REPORT_ARCHIVE_FAILED", alert_id=alert.alert_id,
+             error=f"{type(exc).__name__}: {exc}")
+
     _emit_alert_metrics(alert.risk_level)
     _log("ALERT_CREATED", alert_id=alert.alert_id, risk_level=alert.risk_level.value,
-         with_investigation=investigation is not None)
+         with_investigation=investigation is not None, report_archived=report_uri is not None)
 
+    notification = _notification_text(alert, investigation)
+    if report_uri:
+        notification += f"\nRapport d'investigation : {report_uri}"
     return {
         "alert_id": alert.alert_id,
         "risk_level": alert.risk_level.value,
-        "notification": _notification_text(alert, investigation),
+        "report_uri": report_uri,
+        "notification": notification,
     }

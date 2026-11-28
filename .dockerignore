@@ -12,6 +12,7 @@ __pycache__
 .pytest_cache
 ieee-fraud-detection
 data/storage
+.aws-build
 data/processed
 tests
 infrastructure
