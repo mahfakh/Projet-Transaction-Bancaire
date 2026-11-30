@@ -10,6 +10,8 @@ ieee-fraud-detection/
 *.parquet
 *.zip
 *.tar.gz
+# Modèle LLM local de l'agent (~1 Go, téléchargé avant le build Docker)
+*.gguf
 
 # 2. ENVIRONNEMENT VIRTUEL & DÉPENDANCES
 .venv/

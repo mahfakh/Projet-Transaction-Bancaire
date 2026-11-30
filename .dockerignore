@@ -1,4 +1,4 @@
-# Seuls config/, src/, data/models/ et data/reports/model_metrics.json entrent dans l'image
+# Seuls config/, src/, data/models/, data/llm/ et data/reports/model_metrics.json entrent dans l'image
 .git
 .venv
 venv

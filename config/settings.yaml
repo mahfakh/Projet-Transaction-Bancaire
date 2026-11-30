@@ -36,7 +36,7 @@ behavioral:
 # (voir src/config.py et .env.example). Sur AWS, le template injecte les vrais noms.
 
 agent:
-  provider: "mock" # "mock" (analyse déterministe sans frais) ou "bedrock"   [env: LLM_PROVIDER]
+  provider: "mock" # "mock" (analyse déterministe), "local" (LLM llama.cpp embarqué) ou "bedrock"   [env: LLM_PROVIDER]
   model_id: "amazon.nova-micro-v1:0"                                           # [env: BEDROCK_MODEL_ID]
   temperature: 0.1
   max_tokens: 700

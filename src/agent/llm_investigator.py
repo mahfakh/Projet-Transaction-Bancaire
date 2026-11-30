@@ -16,8 +16,10 @@ Règles impératives :
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -55,7 +57,7 @@ class LLMInvestigator:
 
     def __init__(
         self,
-        provider: Optional[str] = None,  # "mock" ou "bedrock" ; par défaut : configuration (LLM_PROVIDER)
+        provider: Optional[str] = None,  # "mock", "bedrock" ou "local" ; par défaut : configuration (LLM_PROVIDER)
         aws_region: Optional[str] = None,
         model_id: Optional[str] = None,
     ) -> None:
@@ -66,6 +68,7 @@ class LLMInvestigator:
         self.temperature = cfg.llm_temperature
         self.max_tokens = cfg.llm_max_tokens
         self._bedrock_client = None
+        self.local_model_path = os.environ.get("LOCAL_LLM_MODEL_PATH") or str(DEFAULT_LOCAL_MODEL_PATH)
 
     def build_prompt_context(
         self,
@@ -108,6 +111,8 @@ class LLMInvestigator:
 
         if self.provider == "bedrock":
             return self._call_bedrock(context)
+        elif self.provider == "local":
+            return self._call_local_llm(context)
         else:
             return self._generate_structured_analysis(context)
 
@@ -210,31 +215,161 @@ class LLMInvestigator:
                 inferenceConfig={"maxTokens": self.max_tokens, "temperature": self.temperature},
             )
             raw_text = resp["output"]["message"]["content"][0]["text"]
-            parsed = extract_json_object(raw_text)
-
-            uncertainty = str(parsed["uncertainty"]).upper()
-            if uncertainty not in VALID_UNCERTAINTY:
-                raise ValueError("Valeur uncertainty invalide dans la réponse LLM")
-            factors = parsed["observed_risk_factors"]
-            missing = parsed["missing_information"]
-            if (not isinstance(factors, list) or not all(isinstance(x, str) for x in factors)
-                    or not isinstance(missing, list) or not all(isinstance(x, str) for x in missing)):
-                raise ValueError("Les champs de facteurs et d'informations manquantes doivent être des listes de texte")
-
-            # La validation Pydantic rejette une sortie incomplète (ex. résumé manquant)
-            return LLMInvestigation(
-                transaction_id=ctx["transaction_id"],  # jamais repris du modèle : il ne doit rien inventer
-                investigation_summary=str(parsed["investigation_summary"]),
-                observed_risk_factors=factors[:20],
-                missing_information=missing[:20],
-                uncertainty=uncertainty,
-                suggested_review=str(parsed["suggested_review"]),
-                generated_by=f"bedrock:{self.model_id}",
-            )
+            return investigation_from_llm_text(ctx, raw_text, f"bedrock:{self.model_id}")
         except Exception as e:
             print(f"[LLM Agent] Bedrock indisponible, bascule sur l'analyse déterministe : {type(e).__name__}: {e}")
             result = self._generate_structured_analysis(ctx)
             return result.model_copy(update={"generated_by": "rule_based_fallback"})
+
+    def _call_local_llm(self, ctx: Dict[str, Any]) -> LLMInvestigation:
+        """LLM open source exécuté dans le processus (llama.cpp), sans service externe.
+
+        Utilisé sur AWS lorsque Bedrock est bloqué : le modèle GGUF est embarqué dans l'image
+        Lambda. La sortie est contrainte par un schéma JSON (grammaire llama.cpp), puis validée
+        comme une réponse Bedrock. En cas d'échec, repli déterministe signalé.
+        """
+        try:
+            llm = _load_local_llm(self.local_model_path)
+            started = time.perf_counter()
+            resp = llm.create_chat_completion(
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": build_user_prompt(ctx)},
+                ],
+                response_format={"type": "json_object", "schema": INVESTIGATION_JSON_SCHEMA},
+                temperature=self.temperature,
+                max_tokens=self.max_tokens,
+            )
+            raw_text = resp["choices"][0]["message"]["content"]
+            print(json.dumps({"event_type": "LOCAL_LLM_GENERATED",
+                              "seconds": round(time.perf_counter() - started, 1),
+                              "completion_tokens": resp.get("usage", {}).get("completion_tokens")}))
+            return investigation_from_llm_text(ctx, raw_text, f"local:{Path(self.local_model_path).stem}")
+        except Exception as e:
+            print(f"[LLM Agent] LLM local indisponible, bascule sur l'analyse déterministe : {type(e).__name__}: {e}")
+            result = self._generate_structured_analysis(ctx)
+            return result.model_copy(update={"generated_by": "rule_based_fallback"})
+
+
+# Schéma imposé à la génération du LLM local (mêmes champs que le prompt système)
+INVESTIGATION_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "investigation_summary": {"type": "string"},
+        "observed_risk_factors": {"type": "array", "items": {"type": "string"}},
+        "missing_information": {"type": "array", "items": {"type": "string"}},
+        "uncertainty": {"type": "string", "enum": sorted(VALID_UNCERTAINTY)},
+        "suggested_review": {"type": "string"},
+    },
+    "required": ["investigation_summary", "observed_risk_factors", "missing_information",
+                 "uncertainty", "suggested_review"],
+}
+
+DEFAULT_LOCAL_MODEL_PATH = BASE_DIR / "data" / "llm" / "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+
+# Modèle chargé une seule fois par conteneur Lambda (réutilisé entre invocations « warm »)
+_LOCAL_LLM_CACHE: Dict[str, Any] = {}
+
+
+def _inference_threads() -> int:
+    """Nombre de threads de calcul adapté aux vCPU réellement alloués.
+
+    Sur Lambda, os.cpu_count() peut annoncer plus de cœurs que la fonction n'en reçoit
+    (1 vCPU par tranche de ~1 769 Mo) : trop de threads se gênent et ralentissent fortement.
+    """
+    cpus = os.cpu_count() or 2
+    lambda_memory = os.environ.get("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
+    if lambda_memory:
+        cpus = min(cpus, max(1, int(int(lambda_memory) / 1769)))
+    return cpus
+
+
+def _ensure_local_model(model_path: str) -> str:
+    """Retourne un chemin local vers le modèle GGUF, en le téléchargeant si besoin.
+
+    Sur Lambda, le modèle n'est pas dans l'image (lecture de l'image à ~7 Mo/s au démarrage
+    à froid, soit ~170 s pour 1 Go). Il est téléchargé une fois par conteneur dans /tmp depuis
+    LOCAL_LLM_MODEL_URL (https:// ou s3://), puis vérifié par empreinte SHA-256 si fournie.
+    """
+    if Path(model_path).is_file():
+        return model_path
+    url = os.environ.get("LOCAL_LLM_MODEL_URL", "").strip()
+    if not url:
+        raise FileNotFoundError(f"Modèle LLM local introuvable : {model_path}")
+
+    dest = Path(os.environ.get("LOCAL_LLM_CACHE_DIR", "/tmp/llm")) / Path(url.split("?")[0]).name
+    if dest.is_file():
+        return str(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_suffix(dest.suffix + ".part")
+    started = time.perf_counter()
+    if url.startswith("s3://"):
+        import boto3
+        bucket, key = url[5:].split("/", 1)
+        boto3.client("s3").download_file(bucket, key, str(partial))
+    else:
+        import shutil
+        import urllib.request
+        with urllib.request.urlopen(url, timeout=30) as resp, open(partial, "wb") as out:
+            shutil.copyfileobj(resp, out, length=8 * 1024 * 1024)
+
+    expected = os.environ.get("LOCAL_LLM_MODEL_SHA256", "").strip().lower()
+    if expected:
+        import hashlib
+        digest = hashlib.sha256()
+        with open(partial, "rb") as f:
+            for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != expected:
+            partial.unlink(missing_ok=True)
+            raise ValueError("Empreinte SHA-256 du modèle LLM téléchargé invalide")
+    partial.rename(dest)
+    print(json.dumps({"event_type": "LOCAL_LLM_DOWNLOADED", "seconds": round(time.perf_counter() - started, 1),
+                      "bytes": dest.stat().st_size}))
+    return str(dest)
+
+
+def _load_local_llm(model_path: str) -> Any:
+    if model_path not in _LOCAL_LLM_CACHE:
+        local_path = _ensure_local_model(model_path)
+        from llama_cpp import Llama
+        started, threads = time.perf_counter(), _inference_threads()
+        _LOCAL_LLM_CACHE[model_path] = Llama(
+            model_path=local_path,
+            n_ctx=2048,
+            n_threads=threads,
+            use_mmap=False,  # lecture séquentielle complète en mémoire (plus prévisible sur Lambda)
+            verbose=False,
+        )
+        print(json.dumps({"event_type": "LOCAL_LLM_LOADED", "seconds": round(time.perf_counter() - started, 1),
+                          "threads": threads, "cpu_count": os.cpu_count()}))
+    return _LOCAL_LLM_CACHE[model_path]
+
+
+def investigation_from_llm_text(ctx: Dict[str, Any], raw_text: str, generated_by: str) -> LLMInvestigation:
+    """Valide strictement la réponse JSON d'un LLM et construit l'investigation."""
+    parsed = extract_json_object(raw_text)
+
+    uncertainty = str(parsed["uncertainty"]).upper()
+    if uncertainty not in VALID_UNCERTAINTY:
+        raise ValueError("Valeur uncertainty invalide dans la réponse LLM")
+    factors = parsed["observed_risk_factors"]
+    missing = parsed["missing_information"]
+    if (not isinstance(factors, list) or not all(isinstance(x, str) for x in factors)
+            or not isinstance(missing, list) or not all(isinstance(x, str) for x in missing)):
+        raise ValueError("Les champs de facteurs et d'informations manquantes doivent être des listes de texte")
+
+    # La validation Pydantic rejette une sortie incomplète (ex. résumé manquant)
+    return LLMInvestigation(
+        transaction_id=ctx["transaction_id"],  # jamais repris du modèle : il ne doit rien inventer
+        investigation_summary=str(parsed["investigation_summary"]),
+        # Dédoublonnage (les petits modèles répètent parfois un facteur), ordre conservé
+        observed_risk_factors=list(dict.fromkeys(f.strip() for f in factors if f.strip()))[:20],
+        missing_information=list(dict.fromkeys(m.strip() for m in missing if m.strip()))[:20],
+        uncertainty=uncertainty,
+        suggested_review=str(parsed["suggested_review"]),
+        generated_by=generated_by,
+    )
 
 
 if __name__ == "__main__":
