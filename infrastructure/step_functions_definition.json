@@ -7,7 +7,7 @@
       "Comment": "Agent LLM d'investigation (Bedrock ou analyse déterministe selon LLM_PROVIDER)",
       "Resource": "${InvestigateFunctionArn}",
       "ResultPath": "$.investigation",
-      "TimeoutSeconds": 60,
+      "TimeoutSeconds": 180,
       "Retry": [
         {
           "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],

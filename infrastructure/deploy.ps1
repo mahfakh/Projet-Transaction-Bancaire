@@ -2,6 +2,8 @@
 #   .\infrastructure\deploy.ps1
 #   .\infrastructure\deploy.ps1 -AlertEmail "vous@exemple.com"   # + e-mails pour les alertes HIGH
 #   .\infrastructure\deploy.ps1 -SkipBuild                         # redéploie la pile sans reconstruire l'image
+#   .\infrastructure\deploy.ps1 -SageMakerEndpointName fraud-model-prototype   # scoring via SageMaker
+# Prérequis LLM local : modèle GGUF dans data/llm/ (voir infrastructure/README_DEPLOIEMENT.md)
 #
 # Étapes : 1) construit l'image Docker  2) l'envoie UNE fois dans ECR (étiquetée avec le commit git)
 #          3) déploie la pile SAM, dont les 3 fonctions Lambda partagent cette image.
@@ -9,7 +11,8 @@ param(
     [string]$Region = "us-east-1",
     [string]$Repository = "fraud-detection-lambda",
     [string]$AlertEmail = "",
-    [ValidateSet("mock", "bedrock")][string]$LlmProvider = "bedrock",
+    [ValidateSet("mock", "bedrock", "local")][string]$LlmProvider = "local",
+    [string]$SageMakerEndpointName = "",   # vide = modèle de scoring embarqué dans la Lambda
     [switch]$SkipBuild
 )
 $ErrorActionPreference = "Stop"
@@ -57,7 +60,7 @@ if (-not $SkipBuild) {
 }
 
 Write-Host "== Déploiement de la pile (CloudFormation via SAM)" -ForegroundColor Cyan
-$overrides = "ImageUri=$imageUri Environment=prototype LlmProvider=$LlmProvider"
+$overrides = "ImageUri=$imageUri Environment=prototype LlmProvider=$LlmProvider SageMakerEndpointName=$SageMakerEndpointName"
 if ($AlertEmail) { $overrides += " AlertEmail=$AlertEmail" }
 # --image-repository : exigé par SAM pour les fonctions de type Image (l'image est déjà dans ECR, rien n'est renvoyé)
 Invoke-Checked { & $sam deploy --parameter-overrides $overrides --image-repository "$registry/$Repository" --no-confirm-changeset } "sam deploy"

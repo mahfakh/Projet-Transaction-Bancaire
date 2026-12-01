@@ -14,8 +14,7 @@ S3 : rapports JSON minimisés, bucket privé chiffré avec KMS, expiration autom
 ```
 
 Spécificités AWS Academy : toutes les ressources utilisent le rôle existant **LabRole** (création de
-rôles interdite) ; région **us-east-1** ; Bedrock peut être bloqué (repli déterministe signalé par
-`generated_by = rule_based_fallback`).
+rôles interdite) ; région **us-east-1** ; Bedrock est bloqué, d'où le LLM local décrit ci-dessous.
 
 ### Scoring du modèle : Lambda ou SageMaker
 
@@ -26,6 +25,25 @@ avec `scripts/package_sagemaker_model.py`, `Dockerfile.sagemaker` et
 dans le paramètre `SageMakerEndpointName` de la pile SAM. Le `LabRole` doit autoriser
 `sagemaker:InvokeEndpoint`. Sans endpoint accessible, laissez le paramètre vide afin
 que le scoring local à Lambda reste actif.
+
+### Agent LLM : modèle open source embarqué (LLM_PROVIDER=local)
+
+Bedrock est entièrement bloqué dans AWS Academy (tous les modèles renvoient `AccessDeniedException`,
+y compris pour LabRole). L'agent utilise donc par défaut un LLM open source exécuté **dans** la
+Lambda d'investigation : Qwen2.5-1.5B-Instruct (GGUF Q4_K_M, ~1 Go) via llama.cpp
+(`llama-cpp-python`, compilé dans le `Dockerfile`). La sortie est contrainte par un schéma JSON,
+puis validée comme une réponse Bedrock ; en cas d'échec, repli déterministe signalé
+(`generated_by = rule_based_fallback`). Les investigations réussies portent
+`generated_by = local:qwen2.5-1.5b-instruct-q4_k_m`.
+
+La Lambda `fraud-investigate` dispose de 6 144 Mo (≈ 4 vCPU) et 180 s ; facturation à l'usage uniquement.
+
+Le modèle n'est pas versionné (trop volumineux). Avant la première construction de l'image :
+
+```powershell
+New-Item -ItemType Directory -Force data\llm
+curl.exe -L -o data\llm\qwen2.5-1.5b-instruct-q4_k_m.gguf https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf
+```
 
 ## Coût estimé (budget Learner Lab : 50 $)
 
@@ -58,7 +76,8 @@ Options :
 ```powershell
 .\infrastructure\deploy.ps1 -AlertEmail "vous@exemple.com"   # e-mails pour les alertes HIGH (cliquer le lien de confirmation)
 .\infrastructure\deploy.ps1 -SkipBuild                         # modifier la pile sans renvoyer l'image
-.\infrastructure\deploy.ps1 -LlmProvider mock                  # désactiver les tentatives Bedrock
+.\infrastructure\deploy.ps1 -LlmProvider mock                  # analyse déterministe uniquement (sans LLM)
+.\infrastructure\deploy.ps1 -SageMakerEndpointName fraud-model-prototype   # scoring via l'endpoint SageMaker
 ```
 
 ## Démonstration

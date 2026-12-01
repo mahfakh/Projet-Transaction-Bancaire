@@ -1,0 +1,77 @@
+# Thème du tableau de bord (adapté du modèle « dense-dashboard » de Streamlit)
+# Sobre et dense ; la couleur est réservée aux niveaux de risque.
+
+[theme]
+showWidgetBorder = true
+showSidebarBorder = true
+baseRadius = "6px"
+buttonRadius = "6px"
+font = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@600;700&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+baseFontSize = 14
+baseFontWeight = 400
+codeFontSize = "13px"
+headingFontSizes = ["26px", "20px", "16px", "15px", "14px", "12px"]
+headingFontWeights = [700, 600, 600, 600, 500, 500]
+linkUnderline = false
+paddingTop = "1rem"
+paddingBottom = "3rem"
+
+[theme.light]
+primaryColor = "#1E3A8A"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F4F6F9"
+codeBackgroundColor = "#F4F6F9"
+textColor = "#0F172A"
+linkColor = "#1E3A8A"
+borderColor = "#D9DEE7"
+codeTextColor = "#334155"
+greenColor = "#047857"
+redColor = "#B91C1C"
+yellowColor = "#B45309"
+orangeColor = "#C2410C"
+blueColor = "#1E3A8A"
+violetColor = "#6D28D9"
+grayColor = "#64748B"
+chartCategoricalColors = ["#1E3A8A", "#64748B", "#047857", "#C2410C", "#B91C1C", "#0369A1", "#6D28D9", "#B45309"]
+dataframeBorderColor = "#D9DEE7"
+dataframeHeaderBackgroundColor = "#F4F6F9"
+dataframeHeaderTextColor = "#0F172A"
+
+[theme.dark]
+primaryColor = "#60A5FA"
+backgroundColor = "#0B1220"
+secondaryBackgroundColor = "#151E2E"
+codeBackgroundColor = "#151E2E"
+textColor = "#E2E8F0"
+linkColor = "#60A5FA"
+borderColor = "#2A3548"
+codeTextColor = "#CBD5E1"
+greenColor = "#34D399"
+redColor = "#F87171"
+yellowColor = "#FBBF24"
+orangeColor = "#FB923C"
+blueColor = "#60A5FA"
+violetColor = "#A78BFA"
+grayColor = "#94A3B8"
+chartCategoricalColors = ["#60A5FA", "#94A3B8", "#34D399", "#FB923C", "#F87171", "#38BDF8", "#A78BFA", "#FBBF24"]
+dataframeBorderColor = "#2A3548"
+dataframeHeaderBackgroundColor = "#151E2E"
+dataframeHeaderTextColor = "#F1F5F9"
+
+[theme.sidebar]
+paddingTop = "1rem"
+paddingBottom = "1.5rem"
+
+[theme.light.sidebar]
+backgroundColor = "#F4F6F9"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+borderColor = "#D9DEE7"
+
+[theme.dark.sidebar]
+backgroundColor = "#070C16"
+secondaryBackgroundColor = "#151E2E"
+textColor = "#E2E8F0"
+borderColor = "#2A3548"

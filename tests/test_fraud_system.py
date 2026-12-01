@@ -347,6 +347,61 @@ def test_bedrock_failure_falls_back_and_says_so():
     assert agent.investigate({"TransactionAmt": 1.0}, _sample_detection()).generated_by == "rule_based_fallback"
 
 
+class _FakeLlama:
+    def __init__(self, reply):
+        self.reply, self.calls = reply, []
+
+    def create_chat_completion(self, **kwargs):
+        self.calls.append(kwargs)
+        return {"choices": [{"message": {"content": self.reply}}]}
+
+
+def test_local_llm_success_is_labelled_and_schema_constrained(monkeypatch):
+    """LLM local (llama.cpp) : sortie contrainte par schéma JSON, validée et étiquetée."""
+    from src.agent import llm_investigator as module
+
+    fake = _FakeLlama(
+        '{"investigation_summary": "Montant 15x supérieur", "observed_risk_factors": ["montant"],'
+        ' "missing_information": ["3DS"], "uncertainty": "MODERATE", "suggested_review": "Appeler le client"}'
+    )
+    monkeypatch.setitem(module._LOCAL_LLM_CACHE, "fake.gguf", fake)
+    monkeypatch.setenv("LOCAL_LLM_MODEL_PATH", "fake.gguf")
+    inv = LLMInvestigator(provider="local").investigate({"TransactionAmt": 1500.0}, _sample_detection())
+    assert inv.generated_by == "local:fake"
+    assert inv.uncertainty == "MODERATE"
+    assert inv.transaction_id == "TX_AWS_TEST"
+    assert fake.calls[0]["response_format"]["schema"]["required"]
+
+
+def test_local_llm_missing_model_falls_back_and_says_so(monkeypatch, tmp_path):
+    """Sans fichier de modèle, repli déterministe explicitement signalé."""
+    monkeypatch.setenv("LOCAL_LLM_MODEL_PATH", str(tmp_path / "absent.gguf"))
+    monkeypatch.delenv("LOCAL_LLM_MODEL_URL", raising=False)
+    inv = LLMInvestigator(provider="local").investigate({"TransactionAmt": 1500.0}, _sample_detection())
+    assert inv.generated_by == "rule_based_fallback"
+
+
+def test_local_llm_model_download_is_verified(monkeypatch, tmp_path):
+    """Le modèle absent est téléchargé dans le cache puis vérifié par SHA-256."""
+    import hashlib
+    from src.agent.llm_investigator import _ensure_local_model
+
+    source = tmp_path / "src" / "tiny.gguf"
+    source.parent.mkdir()
+    source.write_bytes(b"GGUF-fake-weights")
+    monkeypatch.setenv("LOCAL_LLM_MODEL_URL", source.as_uri())
+    monkeypatch.setenv("LOCAL_LLM_CACHE_DIR", str(tmp_path / "cache"))
+
+    monkeypatch.setenv("LOCAL_LLM_MODEL_SHA256", "0" * 64)
+    with pytest.raises(ValueError, match="SHA-256"):
+        _ensure_local_model(str(tmp_path / "absent.gguf"))
+
+    monkeypatch.setenv("LOCAL_LLM_MODEL_SHA256", hashlib.sha256(b"GGUF-fake-weights").hexdigest())
+    path = _ensure_local_model(str(tmp_path / "absent.gguf"))
+    assert Path(path).read_bytes() == b"GGUF-fake-weights"
+    assert Path(path).parent == tmp_path / "cache"
+
+
 def test_synthetic_generator_without_dataset(tmp_path):
     """Le générateur fonctionne sans le dataset IEEE-CIS (nécessaire pour alimenter Kinesis)."""
     gen = TransactionStreamGenerator(dataset_path=str(tmp_path / "absent.csv"), dlq_output_path=str(tmp_path / "dlq.json"))

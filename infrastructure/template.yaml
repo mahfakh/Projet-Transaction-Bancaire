@@ -28,9 +28,11 @@ Parameters:
     Description: E-mail recevant les alertes HIGH (vide = pas d'abonnement ; confirmer le mail reçu)
   LlmProvider:
     Type: String
-    Default: bedrock
-    AllowedValues: [mock, bedrock]
-    Description: bedrock = tente Bedrock puis repli déterministe signalé si l'accès est refusé
+    Default: local
+    AllowedValues: [mock, bedrock, local]
+    Description: >
+      local = LLM open source (Qwen2.5-1.5B, llama.cpp) embarqué dans l'image Lambda ;
+      bedrock = tente Bedrock (bloqué dans AWS Academy) ; repli déterministe signalé en cas d'échec
   BedrockModelId:
     Type: String
     Default: amazon.nova-micro-v1:0
@@ -180,14 +182,22 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub fraud-investigate-${Environment}
-      Description: Étape Step Functions - agent d'investigation (Bedrock ou analyse déterministe)
+      Description: Étape Step Functions - agent d'investigation (LLM local, Bedrock ou analyse déterministe)
       PackageType: Image
       ImageUri: !Ref ImageUri   # même image pour les 3 fonctions (un seul envoi vers ECR)
       Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}   # AWS Academy : rôle imposé
       ImageConfig:
         Command: [src.aws.lambda_handler.investigate_handler]
-      MemorySize: 512
-      Timeout: 60
+      # LLM local sur CPU : la mémoire Lambda fixe aussi le nombre de vCPU (6 144 Mo ≈ 3,5 vCPU).
+      # Facturation à l'usage uniquement (quelques dixièmes de centime par investigation).
+      MemorySize: 6144
+      Timeout: 180
+      EphemeralStorage:
+        Size: 3072   # /tmp : modèle GGUF téléchargé au démarrage à froid (~1,1 Go)
+      Environment:
+        Variables:
+          LOCAL_LLM_MODEL_URL: https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf
+          LOCAL_LLM_MODEL_SHA256: 6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e
 
   CreateAlertFunction:
     Type: AWS::Serverless::Function
