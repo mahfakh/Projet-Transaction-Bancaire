@@ -45,8 +45,11 @@ class FraudScorer:
         # Chargement de la configuration
         self.config = self._load_config(config_path)
         thresholds = self.config.get("detection", {}).get("thresholds", {})
-        self.low_threshold: float = float(thresholds.get("low_risk", 0.20))
-        self.investigate_threshold: float = float(thresholds.get("investigate", 0.50))
+        # Le seuil d'investigation doit être la même valeur pour la classification et
+        # l'explicabilité ; accepte l'ancien nom low_risk pour les configurations existantes.
+        self.investigate_threshold: float = float(
+            thresholds.get("investigate", thresholds.get("low_risk", 0.20))
+        )
         self.high_threshold: float = float(thresholds.get("high_risk", 0.75))
 
         # Chargement des artefacts
@@ -79,7 +82,7 @@ class FraudScorer:
         """Détermine le niveau de risque selon les seuils configurés (F3)."""
         if score >= self.high_threshold:
             return RiskLevel.HIGH
-        elif score >= self.low_threshold:
+        elif score >= self.investigate_threshold:
             return RiskLevel.INVESTIGATE
         else:
             return RiskLevel.LOW

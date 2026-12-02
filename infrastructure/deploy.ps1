@@ -3,6 +3,7 @@
 #   .\infrastructure\deploy.ps1 -AlertEmail "vous@exemple.com"   # + e-mails pour les alertes HIGH
 #   .\infrastructure\deploy.ps1 -SkipBuild                         # redéploie la pile sans reconstruire l'image
 #   .\infrastructure\deploy.ps1 -SageMakerEndpointName fraud-model-prototype   # scoring via SageMaker
+#
 # Prérequis LLM local : modèle GGUF dans data/llm/ (voir infrastructure/README_DEPLOIEMENT.md)
 #
 # Étapes : 1) construit l'image Docker  2) l'envoie UNE fois dans ECR (étiquetée avec le commit git)
@@ -10,6 +11,7 @@
 param(
     [string]$Region = "us-east-1",
     [string]$Repository = "fraud-detection-lambda",
+    [ValidateSet("prototype", "staging", "production")][string]$Environment = "staging",
     [string]$AlertEmail = "",
     [ValidateSet("mock", "bedrock", "local")][string]$LlmProvider = "local",
     [string]$SageMakerEndpointName = "",   # vide = modèle de scoring embarqué dans la Lambda
@@ -27,13 +29,18 @@ function Invoke-Checked([scriptblock]$Command, [string]$Step) {
 $aws = (Get-Command aws -ErrorAction SilentlyContinue).Source
 if (-not $aws) { $aws = "C:\Program Files\Amazon\AWSCLIV2\aws.exe" }
 $sam = (Get-Command sam -ErrorAction SilentlyContinue).Source
-if (-not $sam) { $sam = "C:\Program Files\Amazon\AWSSAMCLI\bin\sam.cmd" }
+if (-not $sam) {
+    $userSam = Join-Path $env:LOCALAPPDATA "Programs\Amazon\AWSSAMCLI\bin\sam.cmd"
+    if (Test-Path $userSam) { $sam = $userSam }
+    else { $sam = "C:\Program Files\Amazon\AWSSAMCLI\bin\sam.cmd" }
+}
 
 Write-Host "== Vérification des identifiants AWS" -ForegroundColor Cyan
 $account = & $aws sts get-caller-identity --query Account --output text
 if ($LASTEXITCODE -ne 0) { throw "Identifiants AWS invalides ou expirés : recopiez le bloc 'AWS Details' du Learner Lab dans ~/.aws/credentials" }
 
 $registry = "$account.dkr.ecr.$Region.amazonaws.com"
+$stackName = "fraud-detection-$Environment"
 $tag = (git rev-parse --short HEAD).Trim()
 if (git status --porcelain) { $tag = "$tag-dirty-$(Get-Date -Format 'HHmmss')" }  # modifications non commitées
 $imageUri = "$registry/${Repository}:$tag"
@@ -55,16 +62,16 @@ if (-not $SkipBuild) {
     Invoke-Checked { docker tag "${Repository}:$tag" $imageUri } "docker tag"
     Invoke-Checked { docker push $imageUri } "docker push"
 } else {
-    $imageUri = & $aws lambda get-function --function-name fraud-score-prototype --region $Region --query "Code.ImageUri" --output text
+    $imageUri = & $aws lambda get-function --function-name "fraud-score-$Environment" --region $Region --query "Code.ImageUri" --output text
     Write-Host "== Image actuelle réutilisée : $imageUri" -ForegroundColor Cyan
 }
 
 Write-Host "== Déploiement de la pile (CloudFormation via SAM)" -ForegroundColor Cyan
-$overrides = "ImageUri=$imageUri Environment=prototype LlmProvider=$LlmProvider SageMakerEndpointName=$SageMakerEndpointName"
+$overrides = "ImageUri=$imageUri Environment=$Environment LlmProvider=$LlmProvider SageMakerEndpointName=$SageMakerEndpointName"
 if ($AlertEmail) { $overrides += " AlertEmail=$AlertEmail" }
 # --image-repository : exigé par SAM pour les fonctions de type Image (l'image est déjà dans ECR, rien n'est renvoyé)
-Invoke-Checked { & $sam deploy --parameter-overrides $overrides --image-repository "$registry/$Repository" --no-confirm-changeset } "sam deploy"
+Invoke-Checked { & $sam deploy --stack-name $stackName --parameter-overrides $overrides --image-repository "$registry/$Repository" --no-confirm-changeset } "sam deploy"
 
 Write-Host "`n== Terminé. Ressources créées :" -ForegroundColor Green
-& $aws cloudformation describe-stacks --stack-name fraud-detection-prototype --region $Region --query "Stacks[0].Outputs[].[OutputKey,OutputValue]" --output table
+& $aws cloudformation describe-stacks --stack-name $stackName --region $Region --query "Stacks[0].Outputs[].[OutputKey,OutputValue]" --output table
 if ($AlertEmail) { Write-Host "Pensez à cliquer sur le lien de confirmation envoyé à $AlertEmail." -ForegroundColor Yellow }

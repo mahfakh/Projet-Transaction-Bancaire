@@ -17,8 +17,7 @@ data:
 detection:
   # Seuils de décision F3
   thresholds:
-    low_risk: 0.20       # < 0.20 : transaction légitime (Faible risque)
-    investigate: 0.60    # 0.20 - 0.60 : à surveiller / risque modéré
+    investigate: 0.20    # À partir de 0.20 : analyse et revue humaine
     high_risk: 0.80      # >= 0.80 : Risque très élevé (Alerte prioritaire)
   model_type: "lightgbm" # "lightgbm" ou "xgboost" ou "random_forest"
 
@@ -36,10 +35,11 @@ behavioral:
 # (voir src/config.py et .env.example). Sur AWS, le template injecte les vrais noms.
 
 agent:
-  provider: "mock" # "mock" (analyse déterministe), "local" (LLM llama.cpp embarqué) ou "bedrock"   [env: LLM_PROVIDER]
-  model_id: "amazon.nova-micro-v1:0"                                           # [env: BEDROCK_MODEL_ID]
+  provider: "mock" # "mock" (analyse déterministe), "local" (LLM llama.cpp embarqué) ou "bedrock" [env: LLM_PROVIDER]
+  model_id: "amazon.nova-micro-v1:0" # [env: BEDROCK_MODEL_ID]
   temperature: 0.1
   max_tokens: 700
+  auto_investigate: true # true = génère l'analyse automatiquement ; false = à la demande dans le dashboard [env: AUTO_INVESTIGATE]
 
 aws:
   mode: "local" # "local" (émulation complète sans frais) ou "live" (AWS réel)  [env: APP_MODE]
@@ -49,4 +49,6 @@ aws:
   dynamodb_transactions_table: "FraudDetectionTransactions"                      # [env: TRANSACTIONS_TABLE]
   dynamodb_card_history_table: "FraudDetectionCardHistory"                       # [env: CARD_HISTORY_TABLE]
   kinesis_stream_name: "banking-transactions-stream"                             # [env: KINESIS_STREAM]
+  sns_topic_arn: ""                                                              # [env: SNS_TOPIC_ARN]
+  alert_email: ""                                                                # [env: ALERT_EMAIL]
   metrics_namespace: "BankingFraudDetection"                                     # [env: METRICS_NAMESPACE]

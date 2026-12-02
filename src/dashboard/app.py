@@ -4,6 +4,7 @@ Pages :
 - Vue d'ensemble : indicateurs, distribution des scores, dernières transactions
 - File d'alertes : sélection d'une alerte, analyse de l'agent LLM, décision de l'analyste
 - Transactions : recherche et filtres sur les transactions scorées
+- Événements rejetés : revue humaine en lecture seule de la DLQ
 - Modèle : performance du classifieur et choix du seuil
 - Trafic de test : envoi d'événements dans le flux Kinesis (live) ou le pipeline local
 
@@ -26,8 +27,16 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
+from src.agent.llm_investigator import LLMInvestigator, is_local_llm_available
 from src.agent.schemas import AlertStatus
 from src.aws.adapter import CloudStorageAdapter
+from src.aws.notifications import (
+    build_analyst_alert_email,
+    build_cardholder_verification_email,
+    get_audit_logs,
+    get_sent_emails,
+    send_notification_email,
+)
 from src.config import get_config
 
 st.set_page_config(
@@ -82,6 +91,22 @@ def load_alerts() -> List[Dict[str, Any]]:
     return get_storage().get_alerts()
 
 
+@st.cache_data(ttl=10, show_spinner=False)
+def load_rejected_events() -> List[Dict[str, Any]]:
+    from src.aws.dlq import get_rejected_events
+    return get_rejected_events(limit=10)
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def load_sent_emails() -> List[Dict[str, Any]]:
+    return get_sent_emails(limit=50)
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def load_audit_logs() -> List[Dict[str, Any]]:
+    return get_audit_logs(limit=100)
+
+
 @st.cache_data(show_spinner=False)
 def load_model_metrics() -> Dict[str, Any]:
     path = BASE_DIR / "data" / "reports" / "model_metrics.json"
@@ -91,6 +116,9 @@ def load_model_metrics() -> Dict[str, Any]:
 def refresh_data() -> None:
     load_transactions.clear()
     load_alerts.clear()
+    load_rejected_events.clear()
+    load_sent_emails.clear()
+    load_audit_logs.clear()
 
 
 def transactions_frame() -> pd.DataFrame:
@@ -122,8 +150,6 @@ def source_label(generated_by: str | None) -> str:
     """Nom lisible de la méthode qui a rédigé l'analyse."""
     if not generated_by:
         return "Aucune"
-    if generated_by.startswith("local:"):
-        return "LLM local (Qwen2.5-1.5B)" if "qwen" in generated_by.lower() else f"LLM local ({generated_by[6:]})"
     if generated_by.startswith("bedrock:"):
         return f"Bedrock ({generated_by[8:]})"
     if generated_by == "rule_based_fallback":
@@ -224,7 +250,7 @@ def page_overview() -> None:
 
 def page_alerts() -> None:
     st.title("File d'alertes")
-    st.caption("Sélectionnez une alerte pour lire l'analyse de l'agent et enregistrer votre décision. "
+    st.caption("Sélectionnez une alerte pour lire l'analyse de l'agent, dialoguer avec lui et enregistrer votre décision. "
                "Aucune transaction n'est bloquée automatiquement.")
 
     alerts = load_alerts()
@@ -232,47 +258,79 @@ def page_alerts() -> None:
         st.info("Aucune alerte pour l'instant.", icon=":material/info:")
         return
 
-    view = st.segmented_control("Statut", ["À traiter", "Traitées", "Toutes"], default="À traiter",
-                                label_visibility="collapsed", key="alert_view")
-    if view == "À traiter":
-        shown = [a for a in alerts if a.get("status") == AlertStatus.PENDING.value]
-    elif view == "Traitées":
-        shown = [a for a in alerts if a.get("status") != AlertStatus.PENDING.value]
-    else:
-        shown = alerts
-    if not shown:
-        st.caption("Aucune alerte dans cette vue.")
-        return
+    tab_queue, tab_investigations = st.tabs(["File de revue", "Synthèse des investigations LLM"])
 
-    left, right = st.columns([5, 6], gap="medium")
-    with left:
-        event = st.dataframe(
-            alerts_frame(shown),
-            column_order=["créée", "transaction", "risque", "score", "montant", "statut"],
-            column_config={
-                "créée": st.column_config.DatetimeColumn("Créée", format="D MMM, HH:mm"),
-                "transaction": "Transaction",
-                "risque": "Risque",
-                "score": SCORE_COLUMN,
-                "montant": AMOUNT_COLUMN,
-                "statut": "Statut",
-            },
-            hide_index=True,
-            on_select="rerun",
-            selection_mode="single-row",
-            height=560,
-            key=f"alerts_table_{view}",
-            alt="File des alertes",
-        )
-    rows = event.selection.rows
-    alert = shown[rows[0]] if rows else shown[0]
+    with tab_queue:
+        view = st.segmented_control("Statut", ["À traiter", "Traitées", "Toutes"], default="À traiter",
+                                    label_visibility="collapsed", key="alert_view")
+        if view == "À traiter":
+            shown = [a for a in alerts if a.get("status") == AlertStatus.PENDING.value]
+        elif view == "Traitées":
+            shown = [a for a in alerts if a.get("status") != AlertStatus.PENDING.value]
+        else:
+            shown = alerts
+        if not shown:
+            st.caption("Aucune alerte dans cette vue.")
+        else:
+            left, right = st.columns([5, 6], gap="medium")
+            with left:
+                event = st.dataframe(
+                    alerts_frame(shown),
+                    column_order=["créée", "transaction", "risque", "score", "montant", "statut", "analyse"],
+                    column_config={
+                        "créée": st.column_config.DatetimeColumn("Créée", format="D MMM, HH:mm"),
+                        "transaction": "Transaction",
+                        "risque": "Risque",
+                        "score": SCORE_COLUMN,
+                        "montant": AMOUNT_COLUMN,
+                        "statut": "Statut",
+                        "analyse": "Analyse",
+                    },
+                    hide_index=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    height=560,
+                    key=f"alerts_table_{view}",
+                    alt="File des alertes",
+                )
+            rows = event.selection.rows
+            alert = shown[rows[0]] if rows else shown[0]
 
-    with right:
-        render_alert_detail(alert)
+            with right:
+                render_alert_detail(alert)
+
+    with tab_investigations:
+        investigated = [a for a in alerts if a.get("llm_investigation")]
+        if not investigated:
+            st.info("Aucune investigation LLM enregistrée pour le moment.", icon=":material/info:")
+        else:
+            st.caption(f"{len(investigated)} alerte(s) avec analyse structurée")
+            for idx, a in enumerate(investigated[:15]):
+                inv = a["llm_investigation"]
+                title = (
+                    f"{a['transaction_id']} · Score {float(a['fraud_score']):.2f} · "
+                    f"{RISK_LABELS.get(a['risk_level'], a['risk_level'])} · "
+                    f"{source_label(inv.get('generated_by'))}"
+                )
+                with st.expander(title, expanded=idx == 0):
+                    st.write(inv.get("investigation_summary", ""))
+                    st.markdown(f"**Incertitude :** {UNCERTAINTY_LABELS.get(inv.get('uncertainty', ''), inv.get('uncertainty', '—'))}")
+                    st.markdown(f"**Recommandation :** {inv.get('suggested_review', '')}")
+                    st.caption(inv.get("disclaimer", ""))
+
+
+def _provider_label(provider: str, local_ready: bool, local_reason: str) -> str:
+    if provider == "local":
+        return "LLM local (Qwen2.5-1.5B)" if local_ready else f"LLM local (repli : {local_reason})"
+    if provider == "bedrock":
+        return f"AWS Bedrock ({CFG.bedrock_model_id})"
+    return "Règles déterministes (instantané)"
 
 
 def render_alert_detail(alert: Dict[str, Any]) -> None:
+    alert_id = alert["alert_id"]
     tx = alert.get("transaction_data", {})
+    signals = (alert.get("detection_result") or {}).get("behavioral_signals") or {}
     with st.container(border=True):
         st.subheader(alert["transaction_id"])
         with st.container(horizontal=True):
@@ -283,14 +341,71 @@ def render_alert_detail(alert: Dict[str, Any]) -> None:
             st.metric("Montant", f"${float(tx.get('amount', 0)):,.2f}")
             st.metric("Réseau", str(tx.get("card4", "—")).title())
             st.metric("Produit", tx.get("product_code") or "—")
+        meta_parts = []
         if tx.get("user_or_card_key"):
-            st.caption(f"Porteur (pseudonymisé) : `{tx['user_or_card_key']}`")
+            meta_parts.append(f"Porteur : `{tx['user_or_card_key']}`")
+        if signals:
+            meta_parts.append(f"Tx 24h : {signals.get('transactions_last_24h', 1)}")
+            meta_parts.append(f"Moy. historique : ${float(signals.get('avg_amount_historical', 0)):,.2f}")
+            if signals.get("device_changed"):
+                meta_parts.append("Changement d'équipement")
+        if meta_parts:
+            st.caption(" · ".join(meta_parts))
 
     inv = alert.get("llm_investigation")
+    local_ready, local_reason = is_local_llm_available()
+    provider_options = ["mock", "local", "bedrock"]
+    default_idx = provider_options.index(CFG.llm_provider) if CFG.llm_provider in provider_options else 0
+
     with st.container(border=True):
         st.subheader("Analyse de l'agent", icon=":material/psychology:")
+        with st.container(horizontal=True, vertical_alignment="bottom"):
+            provider_choice = st.selectbox(
+                "Moteur d'analyse",
+                provider_options,
+                index=default_idx,
+                format_func=_provider_label,
+                key=f"inv_provider_{alert_id}",
+            )
+            btn_label = "Lancer l'investigation" if not inv else "Relancer l'analyse"
+            btn_icon = ":material/play_arrow:" if not inv else ":material/refresh:"
+            btn_type = "primary" if not inv else "secondary"
+            run_clicked = st.button(btn_label, icon=btn_icon, type=btn_type, key=f"run_inv_{alert_id}")
+
+        notice = st.session_state.pop("last_inv_notice", None)
+        if notice and notice.get("alert_id") == alert_id:
+            if notice.get("error"):
+                st.warning(
+                    f"Fournisseur « {notice['provider']} » indisponible ({notice['error']}) — "
+                    "repli déterministe appliqué.",
+                    icon=":material/warning:",
+                )
+            else:
+                st.success(f"Analyse mise à jour ({source_label(notice.get('generated_by'))}).",
+                           icon=":material/check_circle:")
+
+        if run_clicked:
+            with st.spinner("Investigation en cours…"):
+                agent = LLMInvestigator(provider=provider_choice)
+                new_inv = agent.investigate_alert(alert)
+                ok = get_storage().update_alert_investigation(alert_id, new_inv)
+            if ok:
+                st.session_state["last_inv_notice"] = {
+                    "alert_id": alert_id,
+                    "provider": provider_choice,
+                    "generated_by": new_inv.generated_by,
+                    "error": agent.last_error,
+                }
+                refresh_data()
+                st.rerun()
+            else:
+                st.error("Alerte introuvable : impossible d'enregistrer l'analyse.", icon=":material/error:")
+
         if not inv:
-            st.caption("Aucune analyse automatique : l'investigation a échoué, revue manuelle complète requise.")
+            st.info(
+                "Aucune analyse disponible pour cette alerte. Cliquez sur « Lancer l'investigation » ci-dessus.",
+                icon=":material/info:",
+            )
         else:
             st.write(inv.get("investigation_summary", ""))
             factors, missing = st.columns(2)
@@ -309,7 +424,104 @@ def render_alert_detail(alert: Dict[str, Any]) -> None:
                 " · Avis consultatif, la décision revient à l'analyste."
             )
 
-    with st.form(key=f"decision_{alert['alert_id']}", border=True):
+    with st.container(border=True):
+        st.subheader("Assistant interactif", icon=":material/chat:")
+        st.caption("Interrogez l'agent sur cette alerte (données pseudonymisées, score ML immuable, aucun blocage).")
+        chats: Dict[str, List[Dict[str, Any]]] = st.session_state.setdefault("alert_chats", {})
+        history = chats.setdefault(alert_id, [])
+
+        quick_question: str | None = None
+        with st.container(horizontal=True):
+            for label, prompt_text in [
+                ("Pourquoi ce score ?", "Pourquoi cette transaction a-t-elle reçu ce score et ce niveau de risque ?"),
+                ("Vérifications à faire", "Quelles vérifications concrètes dois-je effectuer avant de décider ?"),
+                ("Message client", "Propose un court message de vérification à envoyer au porteur."),
+            ]:
+                if st.button(label, key=f"quick_{alert_id}_{label}"):
+                    quick_question = prompt_text
+            if history and st.button("Effacer", icon=":material/delete:", key=f"clear_chat_{alert_id}"):
+                chats[alert_id] = []
+                st.rerun()
+
+        for msg in history:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+                if msg["role"] == "assistant":
+                    caption = source_label(msg.get("generated_by"))
+                    if msg.get("fallback_reason"):
+                        caption += f" · repli ({msg['fallback_reason']})"
+                    st.caption(caption)
+
+        with st.form(key=f"chat_form_{alert_id}", clear_on_submit=True):
+            user_question = st.text_input(
+                "Question sur cette alerte",
+                placeholder="Ex. : Quel est l'écart avec l'historique du porteur ?",
+                label_visibility="collapsed",
+            )
+            asked = st.form_submit_button("Poser la question", icon=":material/send:")
+
+        final_question = quick_question or (user_question.strip() if asked and user_question.strip() else None)
+        if final_question:
+            with st.spinner("L'agent prépare sa réponse…"):
+                agent = LLMInvestigator(provider=provider_choice)
+                reply = agent.answer_alert_question(alert, final_question, history=history)
+            history.append({"role": "user", "content": final_question})
+            history.append({
+                "role": "assistant",
+                "content": reply["answer"],
+                "generated_by": reply.get("generated_by"),
+                "fallback_reason": reply.get("fallback_reason"),
+            })
+            st.rerun()
+
+    with st.expander("Notifier par e-mail (SNS / SMTP / simulation)", icon=":material/mail:"):
+        tpl = st.radio(
+            "Modèle de message",
+            ["analyst_alert", "cardholder_check"],
+            horizontal=True,
+            format_func=lambda t: "Alerte analyste / niveau 2" if t == "analyst_alert" else "Vérification porteur (client)",
+            key=f"mail_tpl_{alert_id}",
+        )
+        default_subj, default_body = (
+            build_analyst_alert_email(alert)
+            if tpl == "analyst_alert"
+            else build_cardholder_verification_email(alert)
+        )
+        with st.form(key=f"email_form_{alert_id}_{tpl}"):
+            channel = st.selectbox(
+                "Canal d'envoi",
+                ["local", "sns", "smtp"],
+                format_func=lambda c: {
+                    "local": "Boîte d'envoi locale (simulation)",
+                    "sns": "AWS SNS (Topic configuré)",
+                    "smtp": "E-mail SMTP réel",
+                }[c],
+            )
+            recipient = st.text_input(
+                "Destinataire",
+                value=CFG.alert_email or "",
+                placeholder="analyste@banque.local (ou porteur)",
+            )
+            subject = st.text_input("Objet", value=default_subj)
+            body = st.text_area("Message", value=default_body, height=160)
+            if st.form_submit_button("Envoyer la notification", icon=":material/send:"):
+                try:
+                    rec = send_notification_email(
+                        subject=subject,
+                        body=body,
+                        channel=channel,
+                        recipient=recipient,
+                        alert_id=alert_id,
+                        transaction_id=alert["transaction_id"],
+                        template_type=tpl,
+                    )
+                    refresh_data()
+                    st.toast(f"Notification enregistrée ({rec['status']})", icon=":material/mark_email_read:")
+                    st.success(f"E-mail traité via `{rec['channel']}` → `{rec['recipient']}`.", icon=":material/check_circle:")
+                except Exception as exc:
+                    st.error(f"Échec de l'envoi : {exc}", icon=":material/error:")
+
+    with st.form(key=f"decision_{alert_id}", border=True):
         st.subheader("Décision de l'analyste", icon=":material/gavel:")
         statuses = [s.value for s in AlertStatus]
         current = alert.get("status", AlertStatus.PENDING.value)
@@ -367,9 +579,17 @@ def page_transactions() -> None:
             "factors": st.column_config.ListColumn("Facteurs relevés", width="large"),
         },
         hide_index=True,
-        height=600,
+        height=460,
         alt="Transactions scorées filtrées",
     )
+
+    tx_ids = filtered.sort_values("timestamp", ascending=False)["transaction_id"].tolist()
+    if tx_ids:
+        with st.expander("Inspecter une transaction (détail JSON)", icon=":material/code:"):
+            chosen_tx_id = st.selectbox("Transaction à inspecter", tx_ids, key="tx_inspect_id")
+            raw_tx = next((t for t in load_transactions() if t.get("transaction_id") == chosen_tx_id), None)
+            if raw_tx:
+                st.json(raw_tx, expanded=True)
 
 
 def page_model() -> None:
@@ -429,12 +649,40 @@ def page_model() -> None:
                 )
                 st.altair_chart(chart, height=320, alt="Douze variables les plus utilisées par le modèle")
 
+    with st.container(border=True):
+        st.subheader("Comparatif des cibles expérimentales")
+        roc_v = float(ev.get("roc_auc", 0))
+        pr_v = float(ev.get("pr_auc", 0))
+        rec_v = float(t20.get("recall", 0))
+        f1_v = float(t35.get("f1_score", 0))
+        targets_df = pd.DataFrame([
+            {"Métrique": "ROC-AUC", "Cible": "> 0,93", "Valeur obtenue": f"{roc_v:.4f}",
+             "Statut": "Atteint" if roc_v > 0.93 else "À améliorer"},
+            {"Métrique": "PR-AUC (Average Precision)", "Cible": "> 0,70", "Valeur obtenue": f"{pr_v:.4f}",
+             "Statut": "Atteint" if pr_v > 0.70 else "À améliorer"},
+            {"Métrique": "Rappel (seuil d'alerte 0,20)", "Cible": "> 70 %", "Valeur obtenue": f"{rec_v:.1%}",
+             "Statut": "Atteint" if rec_v > 0.70 else "À améliorer"},
+            {"Métrique": "F1-Score (seuil 0,35)", "Cible": "> 0,70", "Valeur obtenue": f"{f1_v:.4f}",
+             "Statut": "Atteint" if f1_v > 0.70 else "À améliorer"},
+        ])
+        st.dataframe(targets_df, hide_index=True, alt="Comparatif des cibles expérimentales")
+
 
 def page_traffic() -> None:
     st.title("Trafic de test")
     if CFG.is_live:
         st.caption(f"Les événements sont envoyés dans le flux Kinesis `{CFG.kinesis_stream}` et suivent le "
                    "pipeline AWS complet. Les alertes apparaissent après 30 à 60 secondes.")
+        with st.container(border=True):
+            st.subheader("Tester une investigation")
+            st.caption(
+                "Envoie cinq transactions synthétiques rapprochées pour une même carte, avec un montant "
+                "qui augmente et un changement de terminal. Le signal comportemental doit créer une alerte "
+                "INVESTIGATE même si le score ML seul est faible."
+            )
+            if st.button("Envoyer le scénario suspect de démonstration", type="secondary"):
+                sent = send_to_kinesis(count=0, fraud_ratio=0.0, invalid=0, attacks=1)
+                st.success(f"{sent} transactions synthétiques envoyées. Consultez la file d'alertes dans une minute.")
         with st.form("traffic", border=True):
             count = st.slider("Transactions", 5, 50, 10)
             fraud_ratio = st.slider("Part de fraudes", 0.0, 1.0, 0.3, step=0.1)
@@ -446,20 +694,240 @@ def page_traffic() -> None:
                            icon=":material/check_circle:")
     else:
         st.caption("Mode local : les événements passent par le pipeline en mémoire et le stockage fichier.")
+        auto_investigate = st.toggle(
+            "Générer l'analyse de l'agent automatiquement lors de l'ingestion",
+            value=CFG.auto_investigate,
+            help="Désactivez pour créer l'alerte immédiatement et lancer l'investigation à la demande dans « File d'alertes ».",
+        )
         with st.container(horizontal=True):
             for label, scenario, icon in [
                 ("Transaction normale", "random", ":material/check:"),
                 ("Montant anormal", "high_amount", ":material/trending_up:"),
                 ("Fraude du jeu de données", "fraud_burst", ":material/report:"),
+                ("Événement corrompu (DLQ)", "invalid_event", ":material/error:"),
             ]:
                 if st.button(label, icon=icon):
                     from src.aws.orchestration import FraudDetectionPipeline
                     from src.stream.generator import TransactionStreamGenerator
                     tx = TransactionStreamGenerator().generate_event(scenario=scenario)
-                    res = FraudDetectionPipeline().process_transaction(tx)
+                    if tx is None and scenario == "invalid_event":
+                        load_rejected_events.clear()
+                        st.toast("Événement rejeté : consultez Rejets · revue DLQ.", icon=":material/inbox:")
+                        continue
+                    res = FraudDetectionPipeline().process_transaction(tx, auto_investigate=auto_investigate)
                     refresh_data()
                     st.toast(f"{res['transaction_id']} : score {res['fraud_score']:.2f} "
                              f"({RISK_LABELS.get(res['risk_level'], res['risk_level'])})")
+
+        recent = transactions_frame()
+        if not recent.empty:
+            with st.container(border=True):
+                st.subheader("Dernières transactions enregistrées")
+                st.dataframe(
+                    recent.sort_values("timestamp", ascending=False).head(10),
+                    column_order=["timestamp", "transaction_id", "amount", "card_network", "fraud_score", "risque"],
+                    column_config={
+                        "timestamp": st.column_config.DatetimeColumn("Reçue", format="D MMM, HH:mm:ss"),
+                        "transaction_id": "Transaction",
+                        "amount": AMOUNT_COLUMN,
+                        "card_network": "Réseau",
+                        "fraud_score": SCORE_COLUMN,
+                        "risque": "Risque",
+                    },
+                    hide_index=True,
+                    alt="Dernières transactions injectées",
+                )
+
+
+def page_notifications() -> None:
+    st.title("Notifications · AWS SNS & audit")
+    st.caption(
+        "Gestion des abonnements AWS SNS, envoi des notifications d'alerte et consultation du journal d'audit."
+    )
+
+    emails = load_sent_emails()
+    audit_entries = load_audit_logs()
+    sns_subs: List[Dict[str, str]] = []
+    sns_err: str | None = None
+    if CFG.sns_topic_arn:
+        try:
+            sns_subs = load_sns_subscriptions()
+        except Exception as exc:
+            sns_err = str(exc)
+
+    confirmed_subs = sum(1 for s in sns_subs if s.get("status") == "Confirmé")
+    sns_sent = sum(1 for e in emails if e.get("channel") == "sns")
+
+    with st.container(horizontal=True):
+        st.metric("Notifications envoyées", len(emails), border=True)
+        st.metric("Envois AWS SNS", sns_sent, border=True)
+        st.metric("Abonnés SNS confirmés", confirmed_subs, border=True)
+        st.metric("Entrées d'audit", len(audit_entries), border=True)
+
+    sns_state = f"SNS actif (`{CFG.sns_topic_arn.split(':')[-1]}`)" if CFG.sns_topic_arn else "SNS non configuré (`SNS_TOPIC_ARN`)"
+    st.caption(f"{sns_state} · E-mail par défaut : `{CFG.alert_email or 'non défini'}`")
+
+    tab_mail, tab_subs, tab_audit = st.tabs(["Envoi SNS & historique", "Abonnements SNS", "Journal d'audit"])
+
+    with tab_mail:
+        with st.expander("Composer une notification SNS", icon=":material/edit_note:", expanded=not emails):
+            alerts = load_alerts()
+            alert_map = {f"{a['transaction_id']} ({RISK_LABELS.get(a['risk_level'], a['risk_level'])})": a for a in alerts}
+            choices = ["Message libre"] + list(alert_map.keys())
+            chosen_label = st.selectbox("Pré-remplir depuis une alerte", choices, key="notif_alert_pick")
+            if chosen_label == "Message libre":
+                init_subject, init_body = "", ""
+                linked_alert_id, linked_tx_id = None, None
+            else:
+                picked = alert_map[chosen_label]
+                init_subject, init_body = build_analyst_alert_email(picked)
+                linked_alert_id, linked_tx_id = picked.get("alert_id"), picked.get("transaction_id")
+
+            channels = (["sns"] if CFG.sns_topic_arn else []) + ["local"] + (["smtp"] if CFG.smtp_host else [])
+            channel_labels = {
+                "sns": f"AWS SNS ({CFG.sns_topic_arn.split(':')[-1]})" if CFG.sns_topic_arn else "AWS SNS",
+                "local": "Simulation locale (boîte d'envoi)",
+                "smtp": f"SMTP ({CFG.smtp_host})",
+            }
+            with st.form("compose_email_form"):
+                channel = st.selectbox("Canal d'envoi", channels, format_func=lambda c: channel_labels[c])
+                recipient = CFG.alert_email or ""
+                if channel != "sns":
+                    recipient = st.text_input(
+                        "Destinataire",
+                        value=CFG.alert_email or "",
+                        placeholder="analyste@banque.local",
+                    )
+                subject = st.text_input("Objet", value=init_subject, placeholder="[Alerte Fraude] ...")
+                body = st.text_area("Message", value=init_body, height=150)
+                if st.form_submit_button("Envoyer la notification", type="primary", icon=":material/send:"):
+                    try:
+                        rec = send_notification_email(
+                            subject=subject,
+                            body=body,
+                            channel=channel,
+                            recipient=recipient,
+                            alert_id=linked_alert_id,
+                            transaction_id=linked_tx_id,
+                            template_type="manual" if linked_alert_id is None else "analyst_alert",
+                        )
+                        refresh_data()
+                        st.toast(f"Notification enregistrée ({rec['status']})", icon=":material/mark_email_read:")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Échec de l'envoi : {exc}", icon=":material/error:")
+
+        if not emails:
+            st.info("Aucune notification envoyée pour l'instant.", icon=":material/inbox:")
+        else:
+            for idx, mail in enumerate(emails):
+                header = (
+                    f"{mail.get('subject', 'Sans objet')} · {mail.get('channel', '').upper()} "
+                    f"({mail.get('status', '')}) · {str(mail.get('sent_at', ''))[:16].replace('T', ' ')}"
+                )
+                with st.expander(header, expanded=idx == 0):
+                    st.caption(
+                        f"Destinataire : `{mail.get('recipient', '—')}` · "
+                        f"Alerte : `{mail.get('alert_id') or '—'}` · "
+                        f"Réf : `{mail.get('provider_ref') or '—'}`"
+                    )
+                    st.text(mail.get("body", ""))
+
+    with tab_subs:
+        if not CFG.sns_topic_arn:
+            st.warning("Définissez `SNS_TOPIC_ARN` pour gérer les abonnements AWS SNS.", icon=":material/warning:")
+        else:
+            if sns_err:
+                st.warning(f"Lecture des abonnés SNS impossible : {sns_err}", icon=":material/warning:")
+            elif not sns_subs:
+                st.info("Aucun abonné SNS pour l'instant. Ajoutez votre adresse e-mail ci-dessous.", icon=":material/mail:")
+            else:
+                st.dataframe(pd.DataFrame(sns_subs), hide_index=True, alt="Abonnés actuels du topic SNS")
+
+            with st.form("sns_subscribe_form"):
+                sub_email = st.text_input("Abonner une adresse e-mail au topic SNS", placeholder="votre.email@exemple.com")
+                c1, c2 = st.columns([1, 1])
+                do_sub = c1.form_submit_button("Abonner via AWS SNS", type="primary", icon=":material/person_add:")
+                do_ref = c2.form_submit_button("Actualiser les abonnés", icon=":material/refresh:")
+                if do_sub:
+                    try:
+                        res = subscribe_email_to_sns(sub_email)
+                        refresh_data()
+                        st.success(
+                            f"Demande envoyée pour `{res['email']}`. Cliquez sur le lien de confirmation reçu par e-mail.",
+                            icon=":material/check_circle:",
+                        )
+                    except Exception as exc:
+                        st.error(f"Échec de l'abonnement SNS : {exc}", icon=":material/error:")
+                elif do_ref:
+                    load_sns_subscriptions.clear()
+                    st.rerun()
+
+    with tab_audit:
+        combined_audit = list(audit_entries)
+        if not combined_audit:
+            for a in load_alerts():
+                if a.get("analyst_decision"):
+                    combined_audit.append({
+                        "audit_timestamp": a.get("updated_at", ""),
+                        "event_type": "ANALYST_REVIEW_DECISION",
+                        "alert_id": a.get("alert_id"),
+                        "new_status": a.get("status"),
+                        "decision": a.get("analyst_decision"),
+                        "analyst_note": a.get("analyst_note"),
+                    })
+        if not combined_audit:
+            st.info("Aucune entrée dans le journal d'audit.", icon=":material/history:")
+        else:
+            df_audit = pd.DataFrame(combined_audit)
+            types = sorted(df_audit["event_type"].dropna().unique().tolist()) if "event_type" in df_audit else []
+            chosen_types = st.multiselect("Filtrer par type d'événement", types, default=types)
+            filtered_audit = df_audit[df_audit["event_type"].isin(chosen_types)] if types else df_audit
+            st.dataframe(filtered_audit, hide_index=True, height=480, alt="Journal d'audit des actions analystes et LLM")
+
+
+def page_rejected_events() -> None:
+    st.title("Événements corrompus · revue analyste")
+    st.caption(
+        "Les événements rejetés par la validation sont conservés dans la DLQ. Cette page permet à "
+        "l'analyste de consulter la raison et le contenu reçu. Elle ne supprime ni ne rejoue les messages."
+    )
+    if CFG.is_live and not CFG.dlq_url:
+        st.warning(
+            "La file AWS n'est pas configurée pour cette console. Définissez DLQ_URL avec l'URL de la "
+            "file SQS, puis accordez au rôle de la console sqs:ReceiveMessage sur cette file."
+        )
+        return
+
+    if st.button("Actualiser les événements rejetés", icon=":material/refresh:"):
+        load_rejected_events.clear()
+    try:
+        rejected = load_rejected_events()
+    except Exception as exc:
+        st.error(f"Lecture de la DLQ impossible : {exc}", icon=":material/error:")
+        return
+
+    st.metric("Événements à examiner", len(rejected))
+    if not rejected:
+        st.info("Aucun événement rejeté à examiner.", icon=":material/inbox:")
+        return
+
+    for index, event in enumerate(rejected):
+        reason = str(event.get("reason") or "Motif de rejet non renseigné")
+        rejected_at = str(event.get("rejected_at") or "Horodatage indisponible")
+        source = event.get("source")
+        if not isinstance(source, dict):
+            source = {}
+        message_id = str(event.get("message_id") or source.get("sequence_number") or f"Rejet {index + 1}")
+        with st.expander(f"{reason} · {rejected_at} · {message_id}", expanded=index == 0):
+            if source:
+                st.caption(
+                    f"Séquence Kinesis : {source.get('sequence_number', '—')} · "
+                    f"Clé de partition : {source.get('partition_key', '—')} · "
+                    f"Lectures SQS : {event.get('receive_count', '—')}"
+                )
+            st.markdown("**Charge reçue (payload brut)**")
+            st.json(event.get("raw_payload", event), expanded=True)
 
 
 def send_to_kinesis(count: int, fraud_ratio: float, invalid: int, attacks: int) -> int:
@@ -485,6 +953,10 @@ def send_to_kinesis(count: int, fraud_ratio: float, invalid: int, attacks: int) 
 with st.sidebar:
     st.markdown("**Détection de fraude**")
     st.caption(f"{'AWS · ' + CFG.aws_region if CFG.is_live else 'Mode local'} · prototype académique")
+    st.info(
+        "Prototype académique de démonstration : aucun blocage bancaire automatique réel.",
+        icon=":material/shield:",
+    )
     if st.button("Actualiser les données", icon=":material/refresh:", width="stretch"):
         refresh_data()
         st.rerun()
@@ -496,6 +968,8 @@ page = st.navigation(
         st.Page(page_transactions, title="Transactions", icon=":material/receipt_long:", url_path="transactions"),
         st.Page(page_model, title="Modèle", icon=":material/query_stats:", url_path="model"),
         st.Page(page_traffic, title="Trafic de test", icon=":material/send:", url_path="traffic"),
+        st.Page(page_notifications, title="Notifications & Audit", icon=":material/mail:", url_path="notifications"),
+        st.Page(page_rejected_events, title="Rejets · revue DLQ", icon=":material/report:", url_path="rejected-events"),
     ],
 )
 page.run()

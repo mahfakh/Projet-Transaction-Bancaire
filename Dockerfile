@@ -16,7 +16,7 @@ RUN CMAKE_ARGS="-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DG
 # --- Étape 2 : image finale
 FROM public.ecr.aws/lambda/python:3.13
 
-# LightGBM et llama.cpp ont besoin de la bibliothèque OpenMP (libgomp), absente de l'image de base
+# LightGBM ont besoin de la bibliothèque OpenMP (libgomp), absente de l'image de base
 RUN dnf install -y libgomp && dnf clean all
 
 COPY requirements-lambda.txt ${LAMBDA_TASK_ROOT}/

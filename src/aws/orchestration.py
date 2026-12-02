@@ -71,19 +71,22 @@ def build_alert(
 ) -> AlertReview:
     """Construit l'alerte destinée à l'analyste humain (F6)."""
     tx_id = get_transaction_id(raw_tx)
+    tx_payload: Dict[str, Any] = {
+        "amount": float(raw_tx.get("TransactionAmt", raw_tx.get("amount", 0.0))),
+        "card4": str(raw_tx.get("card4", "visa")),
+        "user_or_card_key": str(raw_tx.get("user_or_card_key", "")),
+        "device_info": str(raw_tx.get("DeviceInfo", "")),
+        "product_code": str(raw_tx.get("ProductCD", "")),
+    }
+    if raw_tx.get("P_emaildomain"):
+        tx_payload["P_emaildomain"] = str(raw_tx["P_emaildomain"])
     return AlertReview(
         alert_id=f"ALT_{tx_id}",
         transaction_id=tx_id,
         risk_level=detection.risk_level,
         fraud_score=detection.fraud_score,
         status=AlertStatus.PENDING,
-        transaction_data={
-            "amount": float(raw_tx.get("TransactionAmt", raw_tx.get("amount", 0.0))),
-            "card4": str(raw_tx.get("card4", "visa")),
-            "user_or_card_key": str(raw_tx.get("user_or_card_key", "")),
-            "device_info": str(raw_tx.get("DeviceInfo", "")),
-            "product_code": str(raw_tx.get("ProductCD", "")),
-        },
+        transaction_data=tx_payload,
         detection_result=detection.model_dump(mode="json"),
         llm_investigation=investigation,
     )
@@ -132,16 +135,26 @@ class FraudDetectionPipeline:
         self.storage.save_alert(alert)
         return investigation, alert
 
-    def process_transaction(self, raw_tx: Dict[str, Any]) -> Dict[str, Any]:
+    def process_transaction(
+        self,
+        raw_tx: Dict[str, Any],
+        auto_investigate: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         """Exécute le pipeline de bout en bout pour une transaction (mode local / démonstration)."""
         tx_id = get_transaction_id(raw_tx)
         signals, detection = self.score_and_record(raw_tx)
+        run_investigation = get_config().auto_investigate if auto_investigate is None else auto_investigate
 
         investigation: Optional[LLMInvestigation] = None
         alert: Optional[AlertReview] = None
         if needs_investigation(detection):
-            # L'agent ne reçoit que le contexte autorisé
-            investigation, alert = self.investigate_and_alert(minimal_transaction(raw_tx), detection)
+            min_tx = minimal_transaction(raw_tx)
+            if run_investigation:
+                # L'agent ne reçoit que le contexte autorisé
+                investigation, alert = self.investigate_and_alert(min_tx, detection)
+            else:
+                alert = build_alert(min_tx, detection, None)
+                self.storage.save_alert(alert)
 
         return {
             "transaction_id": tx_id,

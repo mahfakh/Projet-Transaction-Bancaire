@@ -105,6 +105,7 @@ class CloudStorageAdapter:
             dynamodb = boto3.resource("dynamodb", region_name=self.aws_region)
             self.alerts_table = dynamodb.Table(self.alerts_table_name)
             self.transactions_table = dynamodb.Table(self.transactions_table_name)
+            self.audit_log_file = self.storage_dir / "audit_log.jsonl"
         else:
             raise ValueError(f"Mode de stockage inconnu : {self.mode!r}")
 
@@ -256,17 +257,67 @@ class CloudStorageAdapter:
         })
         return True
 
-    def _audit(self, entry: Dict[str, Any]) -> None:
-        """Journal d'audit (F9) : fichier JSONL en local, ligne JSON structurée en live.
+    def update_alert_investigation(
+        self,
+        alert_id: str,
+        investigation: Any,
+    ) -> bool:
+        """Met à jour l'analyse d'investigation (F5) sur une alerte existante et trace l'action."""
+        timestamp = datetime.now().isoformat()
+        inv_dict = (
+            investigation.model_dump(mode="json")
+            if hasattr(investigation, "model_dump")
+            else dict(investigation)
+        )
 
-        En live, la sortie standard est collectée automatiquement par CloudWatch Logs
-        (Lambda) ; l'export dédié vers CloudWatch sera complété avec l'étape monitoring.
-        """
-        line = json.dumps(entry, ensure_ascii=False)
         if self.mode == "local":
-            with open(self.audit_log_file, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+            alerts = self._read_json(self.alerts_file)
+            target = next((a for a in alerts if a["alert_id"] == alert_id), None)
+            if target is None:
+                return False
+            target["llm_investigation"] = inv_dict
+            target["updated_at"] = timestamp
+            self._write_json(self.alerts_file, alerts)
         else:
+            from botocore.exceptions import ClientError
+
+            try:
+                self.alerts_table.update_item(
+                    Key={"alert_id": alert_id},
+                    UpdateExpression="SET llm_investigation = :inv, updated_at = :u",
+                    ConditionExpression="attribute_exists(alert_id)",
+                    ExpressionAttributeValues={
+                        ":inv": to_dynamo(inv_dict),
+                        ":u": timestamp,
+                    },
+                )
+            except ClientError as e:
+                if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                    return False
+                raise
+
+        self._audit({
+            "audit_timestamp": timestamp,
+            "event_type": "ANALYST_LLM_INVESTIGATION",
+            "alert_id": alert_id,
+            "generated_by": inv_dict.get("generated_by"),
+            "uncertainty": inv_dict.get("uncertainty"),
+        })
+        return True
+
+    def _audit(self, entry: Dict[str, Any]) -> None:
+        """Journal d'audit (F9) : écrit dans audit_log.jsonl et journalise sur stdout en mode live."""
+        line = json.dumps(entry, ensure_ascii=False)
+        audit_path = getattr(self, "audit_log_file", None)
+        if audit_path is not None:
+            try:
+                Path(audit_path).parent.mkdir(parents=True, exist_ok=True)
+                with open(audit_path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except OSError:
+                if self.mode == "local":
+                    raise
+        if self.mode != "local":
             print(f"[AUDIT] {line}")
 
 

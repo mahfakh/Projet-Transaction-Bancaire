@@ -322,10 +322,9 @@ class _FakeBedrock:
 
 
 def test_bedrock_success_is_labelled():
-    """Fix 8 : une réponse Bedrock valide est utilisée et étiquetée avec le modèle."""
     agent = LLMInvestigator(provider="bedrock", model_id="test-model")
     agent._bedrock_client = _FakeBedrock(reply=(
-        'Analyse : {"investigation_summary": "Montant 15x supérieur", "observed_risk_factors": ["montant"],'
+        '{"investigation_summary": "Montant 15x supérieur", "observed_risk_factors": ["montant"],'
         ' "missing_information": ["3DS"], "uncertainty": "low", "suggested_review": "Appeler le client"}'
     ))
     inv = agent.investigate({"TransactionAmt": 1500.0}, _sample_detection())
@@ -335,14 +334,11 @@ def test_bedrock_success_is_labelled():
 
 
 def test_bedrock_failure_falls_back_and_says_so():
-    """Fix 8 : si Bedrock est bloqué (cas AWS Academy), repli déterministe explicitement signalé."""
     agent = LLMInvestigator(provider="bedrock", model_id="test-model")
     agent._bedrock_client = _FakeBedrock(error=RuntimeError("AccessDeniedException"))
     inv = agent.investigate({"TransactionAmt": 1500.0}, _sample_detection())
     assert inv.generated_by == "rule_based_fallback"
     assert len(inv.observed_risk_factors) > 0
-
-    # Réponse incomplète (pas de résumé) => rejetée puis repli
     agent._bedrock_client = _FakeBedrock(reply='{"uncertainty": "LOW"}')
     assert agent.investigate({"TransactionAmt": 1.0}, _sample_detection()).generated_by == "rule_based_fallback"
 
@@ -353,13 +349,11 @@ class _FakeLlama:
 
     def create_chat_completion(self, **kwargs):
         self.calls.append(kwargs)
-        return {"choices": [{"message": {"content": self.reply}}]}
+        return {"choices": [{"message": {"content": self.reply}}], "usage": {"completion_tokens": 20}}
 
 
 def test_local_llm_success_is_labelled_and_schema_constrained(monkeypatch):
-    """LLM local (llama.cpp) : sortie contrainte par schéma JSON, validée et étiquetée."""
     from src.agent import llm_investigator as module
-
     fake = _FakeLlama(
         '{"investigation_summary": "Montant 15x supérieur", "observed_risk_factors": ["montant"],'
         ' "missing_information": ["3DS"], "uncertainty": "MODERATE", "suggested_review": "Appeler le client"}'
@@ -374,7 +368,6 @@ def test_local_llm_success_is_labelled_and_schema_constrained(monkeypatch):
 
 
 def test_local_llm_missing_model_falls_back_and_says_so(monkeypatch, tmp_path):
-    """Sans fichier de modèle, repli déterministe explicitement signalé."""
     monkeypatch.setenv("LOCAL_LLM_MODEL_PATH", str(tmp_path / "absent.gguf"))
     monkeypatch.delenv("LOCAL_LLM_MODEL_URL", raising=False)
     inv = LLMInvestigator(provider="local").investigate({"TransactionAmt": 1500.0}, _sample_detection())
@@ -382,20 +375,16 @@ def test_local_llm_missing_model_falls_back_and_says_so(monkeypatch, tmp_path):
 
 
 def test_local_llm_model_download_is_verified(monkeypatch, tmp_path):
-    """Le modèle absent est téléchargé dans le cache puis vérifié par SHA-256."""
     import hashlib
     from src.agent.llm_investigator import _ensure_local_model
-
     source = tmp_path / "src" / "tiny.gguf"
     source.parent.mkdir()
     source.write_bytes(b"GGUF-fake-weights")
     monkeypatch.setenv("LOCAL_LLM_MODEL_URL", source.as_uri())
     monkeypatch.setenv("LOCAL_LLM_CACHE_DIR", str(tmp_path / "cache"))
-
     monkeypatch.setenv("LOCAL_LLM_MODEL_SHA256", "0" * 64)
     with pytest.raises(ValueError, match="SHA-256"):
         _ensure_local_model(str(tmp_path / "absent.gguf"))
-
     monkeypatch.setenv("LOCAL_LLM_MODEL_SHA256", hashlib.sha256(b"GGUF-fake-weights").hexdigest())
     path = _ensure_local_model(str(tmp_path / "absent.gguf"))
     assert Path(path).read_bytes() == b"GGUF-fake-weights"
@@ -482,3 +471,209 @@ def test_history_window_and_cap():
         sig = engine.analyze_and_update(_tx(f"NEW_{i}", 50.0, "iPhone", f"2026-11-17T10:0{i}:00"))
     assert sig.transactions_last_24h == 3  # l'ancienne transaction est hors fenêtre
     assert [e["transaction_id"] for e in engine.store.get("USER_42")] == ["NEW_0", "NEW_1", "NEW_2"]
+
+
+def test_rule_based_high_score_without_amount_deviation_is_coherent():
+    """Un score critique sans anomalie de montant ne doit pas prétendre un score intermédiaire."""
+    investigator = LLMInvestigator(provider="mock")
+    det = DetectionResult(
+        transaction_id="TX_COHERENT",
+        model_version="lgb_test",
+        fraud_score=0.95,
+        risk_level=RiskLevel.HIGH,
+        behavioral_signals=BehavioralSignals(
+            transactions_last_24h=1, avg_amount_historical=450.0, amount_ratio_to_avg=1.0,
+        ),
+    )
+    inv = investigator.investigate({"TransactionAmt": 450.0, "card4": "visa"}, det)
+    assert "intermédiaire" not in inv.investigation_summary
+    assert "critique" in inv.investigation_summary
+    assert inv.uncertainty == "MODERATE"
+
+
+def test_interactive_alert_investigation_chat_and_persistence(tmp_path, monkeypatch):
+    """L'analyste peut relancer l'investigation, dialoguer avec l'agent et persister le résultat."""
+    from src.agent import llm_investigator as module
+
+    adapter = CloudStorageAdapter(mode="local", storage_dir=str(tmp_path / "storage"))
+    det = _sample_detection(0.88)
+    alert = AlertReview(
+        alert_id="ALT_TX_AWS_TEST",
+        transaction_id="TX_AWS_TEST",
+        risk_level=RiskLevel.HIGH,
+        fraud_score=0.88,
+        transaction_data={"amount": 1500.0, "card4": "visa", "product_code": "W"},
+        detection_result=det.model_dump(mode="json"),
+        llm_investigation=None,
+    )
+    adapter.save_alert(alert)
+
+    # 1. Investigation à la demande en mode mock puis persistance
+    stored = adapter.get_alerts()[0]
+    inv = LLMInvestigator(provider="mock").investigate_alert(stored)
+    assert adapter.update_alert_investigation("ALT_TX_AWS_TEST", inv) is True
+    assert adapter.update_alert_investigation("ALT_INCONNU", inv) is False
+    updated = adapter.get_alerts()[0]
+    assert updated["llm_investigation"]["generated_by"] == "rule_based"
+
+    # 2. Questions interactives en mode mock
+    reply_mock = LLMInvestigator(provider="mock").answer_alert_question(
+        updated, "Propose un message de vérification client"
+    )
+    assert reply_mock["generated_by"] == "rule_based"
+    assert "TX_AWS_TEST" in reply_mock["answer"]
+
+    # 3. Chat via LLM local simulé + repli sur erreur
+    fake = _FakeLlama("Le score de 0.88 s'explique par un montant 15x supérieur et un changement de terminal.")
+    monkeypatch.setitem(module._LOCAL_LLM_CACHE, "fake_chat.gguf", fake)
+    monkeypatch.setenv("LOCAL_LLM_MODEL_PATH", "fake_chat.gguf")
+    reply_local = LLMInvestigator(provider="local").answer_alert_question(
+        updated, "Pourquoi ce score ?", history=[{"role": "user", "content": "Salut"}]
+    )
+    assert reply_local["generated_by"] == "local:fake_chat"
+    assert "0.88" in reply_local["answer"]
+
+    failing_agent = LLMInvestigator(provider="bedrock", model_id="test-model")
+    failing_agent._bedrock_client = _FakeBedrock(error=RuntimeError("AccessDeniedException"))
+    reply_fallback = failing_agent.answer_alert_question(updated, "Quelles vérifications faire ?")
+    assert reply_fallback["generated_by"] == "rule_based_fallback"
+    assert "AccessDeniedException" in (reply_fallback["fallback_reason"] or "")
+
+
+def test_pipeline_on_demand_skips_auto_investigation(tmp_path):
+    """Avec auto_investigate=False, l'alerte est créée sans attendre le LLM."""
+    pipeline = FraudDetectionPipeline(mode="local")
+    pipeline.storage = CloudStorageAdapter(mode="local", storage_dir=str(tmp_path / "storage"))
+    tx = TransactionStreamGenerator._synthetic_row(True)
+    tx.pop("isFraud", None)
+    tx["TransactionID"] = "TX_ONDEMAND"
+    res = pipeline.process_transaction(tx, auto_investigate=False)
+    assert res["has_alert"] is True
+    assert res["investigation"] is None
+    alerts = pipeline.storage.get_alerts()
+    assert len(alerts) == 1 and alerts[0]["llm_investigation"] is None
+
+
+def test_email_notifications_local_sns_smtp_and_audit(tmp_path, monkeypatch):
+    """Envoi/simulation d'e-mails (local, SNS, SMTP) et lecture du journal d'audit."""
+    from src.aws.notifications import (
+        build_analyst_alert_email,
+        build_cardholder_verification_email,
+        get_audit_logs,
+        get_sent_emails,
+        send_notification_email,
+    )
+
+    alert = {
+        "alert_id": "ALT_MAIL_1",
+        "transaction_id": "TX_MAIL_1",
+        "risk_level": "HIGH",
+        "fraud_score": 0.91,
+        "transaction_data": {"amount": 950.0, "card4": "visa", "user_or_card_key": "USER_7"},
+        "llm_investigation": {
+            "investigation_summary": "Score critique.",
+            "observed_risk_factors": ["Montant élevé"],
+            "uncertainty": "MODERATE",
+            "suggested_review": "Appeler le porteur",
+            "generated_by": "rule_based",
+        },
+    }
+    subj_a, body_a = build_analyst_alert_email(alert)
+    assert "TX_MAIL_1" in subj_a and "aucun blocage" in body_a
+    subj_c, body_c = build_cardholder_verification_email(alert)
+    assert "950.00" in subj_c and "0.91" not in body_c  # le score interne ne fuit pas vers le client
+
+    storage_dir = tmp_path / "storage"
+    rec_local = send_notification_email(
+        subject=subj_a, body=body_a, channel="local", recipient="sec@banque.local",
+        alert_id="ALT_MAIL_1", transaction_id="TX_MAIL_1", storage_dir=storage_dir,
+    )
+    assert rec_local["status"] == "SIMULATED"
+
+    class _FakeSNS:
+        def __init__(self):
+            self.published = []
+
+        def publish(self, TopicArn, Subject, Message):
+            self.published.append((TopicArn, Subject, Message))
+            return {"MessageId": "sns-msg-123"}
+
+    monkeypatch.setenv("SNS_TOPIC_ARN", "arn:aws:sns:us-east-1:000:alerts")
+    get_config.cache_clear()
+    try:
+        rec_sns = send_notification_email(
+            subject=subj_a, body=body_a, channel="sns", storage_dir=storage_dir, sns_client=_FakeSNS()
+        )
+        assert rec_sns["status"] == "SENT" and rec_sns["provider_ref"] == "sns-msg-123"
+
+        sent_messages = []
+
+        class _FakeSMTP:
+            def __init__(self, host, port, timeout=15):
+                self.host, self.port = host, port
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def ehlo(self):
+                pass
+
+            def starttls(self):
+                pass
+
+            def login(self, user, pwd):
+                pass
+
+            def send_message(self, msg):
+                sent_messages.append(msg)
+
+        monkeypatch.setenv("SMTP_HOST", "smtp.example.local")
+        get_config.cache_clear()
+        rec_smtp = send_notification_email(
+            subject=subj_c, body=body_c, channel="smtp", recipient="client@example.local",
+            storage_dir=storage_dir, smtp_client_factory=_FakeSMTP,
+        )
+        assert rec_smtp["status"] == "SENT" and len(sent_messages) == 1
+    finally:
+        get_config.cache_clear()
+
+    assert len(get_sent_emails(storage_dir)) == 3
+    assert len(get_audit_logs(storage_dir)) == 3
+
+
+def test_sns_subscription_helpers_and_live_audit_persistence(tmp_path, monkeypatch):
+    """Abonnement SNS, liste des abonnés et écriture d'audit même en mode live."""
+    from src.aws.notifications import get_audit_logs, list_sns_subscriptions, subscribe_email_to_sns
+
+    class _FakeSNSAdmin:
+        def __init__(self):
+            self.subs = []
+
+        def subscribe(self, TopicArn, Protocol, Endpoint):
+            self.subs.append({"Protocol": Protocol, "Endpoint": Endpoint, "SubscriptionArn": "pending confirmation"})
+            return {"SubscriptionArn": "pending confirmation"}
+
+        def list_subscriptions_by_topic(self, TopicArn):
+            return {"Subscriptions": self.subs}
+
+    fake_sns = _FakeSNSAdmin()
+    storage_dir = tmp_path / "live_storage"
+    monkeypatch.setenv("SNS_TOPIC_ARN", "arn:aws:sns:us-east-1:000:alerts")
+    get_config.cache_clear()
+    try:
+        res = subscribe_email_to_sns("analyste@exemple.com", storage_dir=storage_dir, sns_client=fake_sns)
+        assert res["email"] == "analyste@exemple.com"
+        subs = list_sns_subscriptions(sns_client=fake_sns)
+        assert len(subs) == 1 and subs[0]["status"] == "En attente de confirmation"
+    finally:
+        get_config.cache_clear()
+
+    # _audit en mode live écrit aussi dans audit_log.jsonl si le chemin est accessible
+    adapter = _live_adapter()
+    adapter.audit_log_file = storage_dir / "audit_log.jsonl"
+    adapter._audit({"audit_timestamp": "2026-12-02T15:00:00", "event_type": "TEST_LIVE_AUDIT"})
+    entries = get_audit_logs(storage_dir)
+    assert any(e["event_type"] == "TEST_LIVE_AUDIT" for e in entries)

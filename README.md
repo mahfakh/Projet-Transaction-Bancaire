@@ -72,7 +72,7 @@
 
 ## Déploiement AWS
 
-L'architecture cible est serverless sur AWS Academy Learner Lab : Kinesis → Lambda (modèle embarqué dans une image Docker) → DynamoDB, investigation orchestrée par Step Functions, notification SNS, observabilité CloudWatch. Le déploiement AWS reste à effectuer dans votre compte ; les instructions sont dans [infrastructure/README_DEPLOIEMENT.md](infrastructure/README_DEPLOIEMENT.md).
+L'architecture serverless est déployée sur AWS Academy Learner Lab dans la pile `fraud-detection-staging` : Kinesis → Lambda (modèle embarqué dans une image Docker) → DynamoDB, investigation orchestrée par Step Functions, notification SNS et observabilité CloudWatch. Les ressources et commandes de démonstration sont dans [infrastructure/README_DEPLOIEMENT.md](infrastructure/README_DEPLOIEMENT.md).
 
 Les mêmes modules tournent en local (`APP_MODE=local`, stockage fichier, sans frais) ou sur AWS (`APP_MODE=live`), voir `.env.example`.
 
@@ -199,10 +199,8 @@ python scripts/check_data_drift.py ieee-fraud-detection/test_transaction.csv --i
 ```
 Le rapport affiche les variables dont le PSI atteint 0,20 ; la commande retourne le code 2 si une dérive est détectée. Cela déclenche une analyse et une évaluation sur des données étiquetées, pas un réentraînement automatique. Vérifiez les résultats d'analystes dès qu'ils sont disponibles et comparez le candidat au modèle en service avant promotion.
 
-### G. Agent LLM sur Bedrock
+### G. Deterministic investigation
 L'agent conserve un mode local `mock` sans frais et peut appeler Bedrock avec `LLM_PROVIDER=bedrock`. Le modèle par défaut est configurable (`BEDROCK_MODEL_ID=amazon.nova-micro-v1:0` dans `us-east-1`). Les prompts versionnés sont dans `src/agent/prompts.py`. Le contexte est limité aux signaux nécessaires ; aucune décision de blocage n'est déléguée au LLM et une réponse non conforme déclenche le repli déterministe. Dans Learner Lab, l'appel dépend des permissions Bedrock du rôle et de l'accès au modèle.
-
----
 
 ### H. Injection de Données de Démonstration (Flux & Alertes)
 Pour alimenter la base de données locale avec un lot initial de transactions simulées et d'alertes à réviser :

@@ -32,11 +32,20 @@ class AppConfig:
     card_history_table: str
     s3_bucket: str
     kinesis_stream: str
+    dlq_url: str
+    sns_topic_arn: str
+    alert_email: str
+    smtp_host: str
+    smtp_port: int
+    smtp_user: str
+    smtp_password: str
+    smtp_sender: str
     metrics_namespace: str
     llm_provider: str  # "mock" (analyse déterministe) ou "bedrock"
     bedrock_model_id: str
     llm_temperature: float
     llm_max_tokens: int
+    auto_investigate: bool
     model_lifecycle: Dict[str, Any]
     storage_dir: Path
 
@@ -55,6 +64,14 @@ def _load_yaml(path: Path) -> Dict[str, Any]:
 def _env(name: str, default: Any) -> Any:
     value = os.environ.get(name)
     return value if value not in (None, "") else default
+
+
+def _as_bool(value: Any, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    return str(value).strip().lower() in ("1", "true", "yes", "oui", "on")
 
 
 @lru_cache(maxsize=None)
@@ -77,11 +94,20 @@ def get_config(settings_path: str | None = None) -> AppConfig:
         card_history_table=_env("CARD_HISTORY_TABLE", aws.get("dynamodb_card_history_table", "FraudDetectionCardHistory")),
         s3_bucket=_env("S3_BUCKET", aws.get("s3_bucket", "")),
         kinesis_stream=_env("KINESIS_STREAM", aws.get("kinesis_stream_name", "banking-transactions-stream")),
+        dlq_url=_env("DLQ_URL", aws.get("dlq_url", "")),
+        sns_topic_arn=_env("SNS_TOPIC_ARN", aws.get("sns_topic_arn", "")),
+        alert_email=_env("ALERT_EMAIL", aws.get("alert_email", "")),
+        smtp_host=_env("SMTP_HOST", ""),
+        smtp_port=int(_env("SMTP_PORT", 587)),
+        smtp_user=_env("SMTP_USER", ""),
+        smtp_password=_env("SMTP_PASSWORD", ""),
+        smtp_sender=_env("SMTP_SENDER", ""),
         metrics_namespace=_env("METRICS_NAMESPACE", aws.get("metrics_namespace", "BankingFraudDetection")),
         llm_provider=str(_env("LLM_PROVIDER", agent.get("provider", "mock"))).lower(),
         bedrock_model_id=_env("BEDROCK_MODEL_ID", agent.get("model_id", "")),
         llm_temperature=float(_env("LLM_TEMPERATURE", agent.get("temperature", 0.1))),
         llm_max_tokens=int(_env("LLM_MAX_TOKENS", agent.get("max_tokens", 700))),
+        auto_investigate=_as_bool(_env("AUTO_INVESTIGATE", agent.get("auto_investigate", True))),
         model_lifecycle=model_lifecycle,
         storage_dir=Path(_env("LOCAL_STORAGE_DIR", str(BASE_DIR / "data" / "storage"))),
     )

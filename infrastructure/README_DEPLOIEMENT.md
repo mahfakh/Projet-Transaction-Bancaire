@@ -14,7 +14,7 @@ S3 : rapports JSON minimisés, bucket privé chiffré avec KMS, expiration autom
 ```
 
 Spécificités AWS Academy : toutes les ressources utilisent le rôle existant **LabRole** (création de
-rôles interdite) ; région **us-east-1** ; Bedrock est bloqué, d'où le LLM local décrit ci-dessous.
+rôles interdite) ; région **us-east-1**; analyse locale ou déterministe uniquement.
 
 ### Scoring du modèle : Lambda ou SageMaker
 
@@ -69,13 +69,17 @@ Depuis la racine du projet :
 
 Le script construit l'image Docker, l'envoie **une seule fois** dans le dépôt ECR `fraud-detection-lambda`
 (étiquetée avec le commit git, pour savoir quelle version tourne), puis déploie la pile SAM :
-les 3 fonctions Lambda partagent cette image.
+les 3 fonctions Lambda partagent cette image. Par défaut, il crée la pile `fraud-detection-staging`
+et des ressources suffixées `staging` : l'ancienne pile `fraud-detection-lab` possède déjà plusieurs
+noms `prototype` (Kinesis, tables et SNS). Cette pile existante est conservée. Le shard staging ajoute
+environ **0,36 $/jour** tant que la pile tourne.
 
 Options :
 
 ```powershell
 .\infrastructure\deploy.ps1 -AlertEmail "vous@exemple.com"   # e-mails pour les alertes HIGH (cliquer le lien de confirmation)
 .\infrastructure\deploy.ps1 -SkipBuild                         # modifier la pile sans renvoyer l'image
+.\infrastructure\deploy.ps1 -Environment production           # utiliser les ressources suffixées production
 .\infrastructure\deploy.ps1 -LlmProvider mock                  # analyse déterministe uniquement (sans LLM)
 .\infrastructure\deploy.ps1 -SageMakerEndpointName fraud-model-prototype   # scoring via l'endpoint SageMaker
 ```
@@ -84,20 +88,26 @@ Options :
 
 ```powershell
 # Envoyer des transactions (normales, frauduleuses, 2 invalides, 1 attaque « carte compromise »)
-.\.venv\Scripts\python.exe src\stream\kinesis_producer.py --stream banking-transactions-prototype --count 30 --fraud-ratio 0.3 --invalid 2 --attack 1
+.\.venv\Scripts\python.exe src\stream\kinesis_producer.py --stream banking-transactions-staging --count 30 --fraud-ratio 0.3 --invalid 2 --attack 1
 
 # Tableau de bord sur les données AWS réelles
-$env:APP_MODE="live"; $env:ALERTS_TABLE="FraudDetectionAlerts-prototype"; $env:TRANSACTIONS_TABLE="FraudDetectionTransactions-prototype"; $env:CARD_HISTORY_TABLE="FraudDetectionCardHistory-prototype"
+$env:APP_MODE="live"; $env:ALERTS_TABLE="FraudDetectionAlerts-staging"; $env:TRANSACTIONS_TABLE="FraudDetectionTransactions-staging"; $env:CARD_HISTORY_TABLE="FraudDetectionCardHistory-staging"
 .\.venv\Scripts\streamlit.exe run src\dashboard\app.py
 ```
 
-Dans la console AWS : *Step Functions* → `fraud-investigation-prototype` (graphe de chaque exécution),
-*CloudWatch* → *Log groups* `/aws/lambda/fraud-*`, *SQS* → `fraud-dlq-prototype` (événements rejetés).
+Dans la console AWS : *Step Functions* → `fraud-investigation-staging` (graphe de chaque exécution),
+*CloudWatch* → *Log groups* `/aws/lambda/fraud-*`, *SQS* → `fraud-dlq-staging` (événements rejetés).
+
+Pour afficher les rejets dans la page **Rejets · revue DLQ** du tableau analyste, configurez
+`DLQ_URL` avec la sortie `DeadLetterQueueUrl` de la pile et accordez au rôle utilisé par Streamlit
+`sqs:ReceiveMessage` sur cette file. La page est en lecture seule et ne supprime pas les messages.
+Le bouton **Envoyer le scénario suspect de démonstration** envoie cinq événements synthétiques liés
+au même profil afin de tester l'escalade comportementale et le déclenchement d'une investigation.
 
 ## Tout supprimer (indispensable après la soutenance)
 
 ```powershell
-sam delete --stack-name fraud-detection-prototype --region us-east-1
+sam delete --stack-name fraud-detection-staging --region us-east-1
 aws ecr delete-repository --repository-name fraud-detection-lambda --force --region us-east-1
 ```
 
